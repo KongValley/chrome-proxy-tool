@@ -34,12 +34,20 @@
     </header>
 
     <div id="conflictBanner" class="alert alert-warning hidden">
-      <span>⚠️</span>
+      <svg class="ui-icon alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+        <line x1="12" y1="9" x2="12" y2="13" />
+        <line x1="12" y1="17" x2="12.01" y2="17" />
+      </svg>
       <div>Chrome 代理权限当前被其他扩展或系统策略接管，本插件的设置可能不会生效。</div>
     </div>
 
     <div id="errorBanner" class="alert alert-danger hidden">
-      <span>❗</span>
+      <svg class="ui-icon alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="9.5" />
+        <line x1="12" y1="8" x2="12" y2="12.5" />
+        <line x1="12" y1="16" x2="12.01" y2="16" />
+      </svg>
       <div class="error-banner-body">
         <div id="errorBannerText">检测到代理连接错误</div>
         <button id="btnViewErrors" class="link-btn">查看诊断</button>

@@ -55,6 +55,28 @@ let bypassOriginal = null;
 let refreshId = 0;
 let pendingChanges = 0;
 
+function createArrowIcon(direction) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'ui-icon');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const line = document.createElementNS(ns, 'line');
+  line.setAttribute('x1', '12');
+  line.setAttribute('y1', direction === 'up' ? '19' : '5');
+  line.setAttribute('x2', '12');
+  line.setAttribute('y2', direction === 'up' ? '5' : '19');
+  const head = document.createElementNS(ns, 'polyline');
+  head.setAttribute('points', direction === 'up' ? '6 11 12 5 18 11' : '6 13 12 19 18 13');
+  svg.append(line, head);
+  return svg;
+}
+
 const $ = (id) => document.getElementById(id);
 
 function showToast(msg) {
@@ -264,14 +286,16 @@ function renderRulesTab() {
     const btnUp = document.createElement('button');
     btnUp.className = 'icon-btn';
     btnUp.title = '上移优先级';
-    btnUp.textContent = '↑';
+    btnUp.setAttribute('aria-label', '上移优先级');
+    btnUp.appendChild(createArrowIcon('up'));
     btnUp.disabled = index === 0;
     btnUp.addEventListener('click', () => persistChange({ type: 'MOVE_RULE', id: rule.id, delta: -1 }));
 
     const btnDown = document.createElement('button');
     btnDown.className = 'icon-btn';
     btnDown.title = '下移优先级';
-    btnDown.textContent = '↓';
+    btnDown.setAttribute('aria-label', '下移优先级');
+    btnDown.appendChild(createArrowIcon('down'));
     btnDown.disabled = index === state.rules.length - 1;
     btnDown.addEventListener('click', () => persistChange({ type: 'MOVE_RULE', id: rule.id, delta: 1 }));
 

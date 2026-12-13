@@ -117,19 +117,51 @@ body {
 }
 
 .proxy-select-row {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 0 0 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--surface);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.proxy-select-row .dot {
+  position: absolute;
+  left: 10px;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.proxy-select-row:hover {
+  border-color: var(--border-strong);
+}
+
+.proxy-select-row:focus-within,
+.proxy-select-row:has(.select:open) {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft);
 }
 
 .proxy-select-row .select {
+  width: 100%;
+  flex: 1;
+  min-width: 0;
   border: none;
-  background: transparent;
-  padding: 7px 8px 7px 0;
+  background-color: transparent;
+  padding: 7px 30px 7px 25px;
+  box-shadow: none;
+}
+
+@supports (appearance: base-select) {
+  .proxy-select-row .select {
+    padding-right: 10px;
+  }
+}
+
+.proxy-select-row .select:focus,
+.proxy-select-row .select:open {
+  border-color: transparent;
   box-shadow: none;
 }
 

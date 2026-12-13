@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -380,6 +381,14 @@ test('manifest.json is valid and every referenced file exists', () => {
   const root = process.cwd();
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
+  assert.equal(typeof manifest.key, 'string');
+  assert.match(manifest.key, /^[A-Za-z0-9+/=]+$/);
+  const pubKey = crypto.createPublicKey({
+    key: Buffer.from(manifest.key, 'base64'),
+    format: 'der',
+    type: 'spki',
+  });
+  assert.equal(pubKey.asymmetricKeyType, 'rsa');
 
   const filesToCheck = [
     manifest.background.service_worker,
