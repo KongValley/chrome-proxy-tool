@@ -359,10 +359,8 @@ function runUrlTester() {
 
   const ev = evaluateUrl(state, raw);
   out.classList.remove('hidden');
-  out.innerHTML = '';
 
-  const left = document.createElement('div');
-  const pill = document.createElement('span');
+  const pill = $('testerRoute');
   if (!ev.manageable) {
     pill.className = 'pill pill-neutral';
     pill.textContent = '无效或不可管理网址';
@@ -377,10 +375,7 @@ function runUrlTester() {
     pill.textContent = '直接连接';
   }
 
-  const detail = document.createElement('span');
-  detail.style.marginLeft = '10px';
-  detail.style.fontSize = '12px';
-  detail.style.color = 'var(--text-secondary)';
+  const detail = $('testerDetail');
   if (!ev.manageable) {
     detail.textContent = '请输入有效的 http/https 网址或域名';
   } else if (ev.reason === 'implicit_bypass') {
@@ -388,22 +383,14 @@ function runUrlTester() {
   } else if (ev.reason === 'no_proxy_configured') {
     detail.textContent = '缺少代理节点，请添加节点后重新测试';
   } else if (ev.matchedRule) {
-    detail.textContent = `命中规则：${ev.matchedRule.pattern} (${RULE_TYPE_LABELS[ev.matchedRule.type]})`;
+    detail.textContent = `命中规则：${ev.matchedRule.pattern}（${RULE_TYPE_LABELS[ev.matchedRule.type]}）`;
   } else if (ev.matchedBypass) {
     detail.textContent = `命中直连白名单：${ev.matchedBypass}`;
   } else {
     detail.textContent = `未命中特定规则（模式：${MODE_LABELS[state.mode]}）`;
   }
 
-  left.append(pill, detail);
-
-  const right = document.createElement('span');
-  right.className = 'mono';
-  right.style.fontSize = '11px';
-  right.style.color = 'var(--text-muted)';
-  right.textContent = `PAC 返回: ${ev.pacReturn}`;
-
-  out.append(left, right);
+  $('testerPac').textContent = `PAC 返回：${ev.pacReturn}`;
 }
 
 function renderColorPicker() {

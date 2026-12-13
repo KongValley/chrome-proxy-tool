@@ -1,6 +1,6 @@
 {
   "name": "chrome-proxy-tool",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "ProxyPilot - Chrome extension for managing per-website proxy routing",
   "type": "module",
   "scripts": {

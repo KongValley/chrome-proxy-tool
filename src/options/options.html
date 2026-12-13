@@ -66,7 +66,7 @@
       </nav>
 
       <div class="sidebar-footer">
-        <div>v1.0.2 · Manifest V3</div>
+        <div>v1.0.3 · Manifest V3</div>
       </div>
     </aside>
 
@@ -153,12 +153,29 @@
         </div>
 
         <div class="panel-card">
-          <div class="card-title">实时网址测试器</div>
+          <label class="card-title" for="testerUrlInput">实时网址测试器</label>
           <div class="tester-row">
-            <input id="testerUrlInput" class="input mono" type="text" placeholder="输入任意网址测试当前匹配结果，例如 https://api.github.com/repos" />
-            <button id="btnRunTester" class="btn">测试</button>
+            <div class="tester-field">
+              <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M3 12h18" />
+                <ellipse cx="12" cy="12" rx="4" ry="9" />
+              </svg>
+              <input id="testerUrlInput" class="input mono" type="text" inputmode="url" spellcheck="false" placeholder="输入网址或域名，例如 api.github.com" />
+            </div>
+            <button id="btnRunTester" class="btn btn-primary">
+              <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                <circle cx="10.5" cy="10.5" r="7.5" />
+                <path d="m16 16 5 5" />
+              </svg>
+              测试
+            </button>
           </div>
-          <div id="testerResult" class="tester-result hidden"></div>
+          <div id="testerResult" class="tester-result hidden" role="status">
+            <span id="testerRoute"></span>
+            <span id="testerDetail"></span>
+            <span id="testerPac" class="tester-pac mono"></span>
+          </div>
         </div>
 
         <div class="panel-card">
