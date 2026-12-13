@@ -41,4 +41,4 @@ npx playwright-core install chromium
 npm run test:browser
 ```
 
-运行 `npm run icons` 会从 `icons/proxypilot.png` 重新生成扩展清单中的四种图标尺寸。
+运行 `npm run icons` 会从 `icons/proxypilot.svg` 重新生成扩展清单中的四种 PNG 图标尺寸。
