@@ -1,9 +1,10 @@
-import { MODES, RULE_ACTIONS, RULE_TYPES, createDefaultState, normalizeState } from '../core/defaults.js';
+import { MODES, RULE_ACTIONS, RULE_TYPES } from '../core/defaults.js';
 import { parseUrlInfo } from '../core/domain.js';
-import { evaluateUrl, removeSiteRule, upsertSiteRule } from '../core/matcher.js';
+import { changeConfig, parseConfig, validateProxyDependencies } from '../core/config.js';
+import { canonicalHost, parseBypass } from '../core/hosts.js';
+import { evaluateUrl, implicitBypass, isWindows, removeSiteRule, upsertSiteRule } from '../core/matcher.js';
 import { buildChromeProxyConfig, generatePacScript } from '../core/pac.js';
 import {
-  STORAGE_KEY,
   appendError,
   clearErrors,
   loadErrors,
@@ -17,13 +18,74 @@ const MENU_DIRECT_SITE = 'proxypilot_direct_site';
 const MENU_OPEN_OPTIONS = 'proxypilot_open_options';
 
 let cachedState = null;
+let loading = null;
+let routingError = '';
+let cachedConfig = null;
+let badgeStatus = null;
 const authAttempts = new Map();
+let writes = Promise.resolve();
+
+function enqueue(operation) {
+  const result = writes.then(operation);
+  writes = result.catch(() => {});
+  return result;
+}
 
 async function getState() {
-  if (!cachedState) {
-    cachedState = await loadState();
+  if (cachedState) return cachedState;
+  loading ??= loadState().then(async state => {
+    try {
+      await validateRouting(state);
+    } catch (error) {
+      routingError = error.message;
+    }
+    cachedState = state;
+    return state;
+  }).finally(() => { loading = null; });
+  return loading;
+}
+
+function authEndpoint(proxy) {
+  return `auth:${proxy.scheme}://${proxy.host}:${proxy.port}`;
+}
+
+async function identityDigest(proxy) {
+  const bytes = new TextEncoder().encode(JSON.stringify([proxy.username, proxy.password]));
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest)).join('.');
+}
+
+// Chrome may reuse an authenticated proxy connection without another auth event.
+// Keep the identity across service worker restarts, including after node deletion.
+async function validateRouting(state) {
+  validateProxyDependencies(state);
+  if (state.mode === MODES.DIRECT || state.mode === MODES.SYSTEM) return;
+  const used = new Set();
+  if (state.mode === MODES.GLOBAL || state.autoDefaultAction === RULE_ACTIONS.PROXY) {
+    used.add(state.activeProxyId);
   }
-  return cachedState;
+  if (state.mode === MODES.AUTO) {
+    for (const rule of state.rules) {
+      if (rule.enabled && rule.action === RULE_ACTIONS.PROXY) used.add(rule.proxyId || state.activeProxyId);
+    }
+  }
+  const endpoints = new Map();
+  for (const proxy of state.proxies) {
+    if (!used.has(proxy.id) || proxy.scheme.startsWith('socks')) continue;
+    const key = authEndpoint(proxy);
+    const prior = endpoints.get(key);
+    if (prior && (prior.username !== proxy.username || prior.password !== proxy.password)) {
+      throw new Error('同一代理地址和端口无法按网站区分账号，请使用不同地址或端口');
+    }
+    endpoints.set(key, proxy);
+  }
+  if (!endpoints.size) return;
+  const identities = await chrome.storage.session.get([...endpoints.keys()]);
+  for (const [key, proxy] of endpoints) {
+    if (identities[key] && identities[key] !== await identityDigest(proxy)) {
+      throw new Error('Chrome 已缓存该代理的认证信息。请使用不同地址或端口，或完全退出浏览器后重新选择账号');
+    }
+  }
 }
 
 async function getProxyControlStatus() {
@@ -46,32 +108,99 @@ async function getProxyControlStatus() {
   }
 }
 
-async function applyProxySettings(state) {
-  const config = buildChromeProxyConfig(state);
-  try {
-    await chrome.proxy.settings.set({
-      value: config,
-      scope: 'regular',
-    });
-  } catch (err) {
-    await appendError({
-      error: '应用代理设置失败',
-      details: err?.message || String(err),
-      fatal: true,
-    });
+function isEffective(config, control) {
+  if (control.levelOfControl !== 'controlled_by_this_extension') return false;
+  const actual = control.value;
+  if (actual?.mode !== config.mode) return false;
+  if (config.mode === 'pac_script') return actual.pacScript?.data === config.pacScript.data;
+  if (config.mode !== 'fixed_servers') return true;
+  const proxy = actual.rules?.singleProxy;
+  const expected = config.rules.singleProxy;
+  return proxy?.scheme === expected.scheme &&
+    canonicalHost(proxy.host) === canonicalHost(expected.host) && proxy.port === expected.port &&
+    JSON.stringify(actual.rules.bypassList || []) === JSON.stringify(config.rules.bypassList);
+}
+
+function stateIsEffective(state, control) {
+  if (state !== cachedState || routingError) return false;
+  cachedConfig ??= buildChromeProxyConfig(state);
+  return isEffective(cachedConfig, control);
+}
+
+async function applyProxySettings(config, previous) {
+  if (previous.error || previous.controlledByOther) {
+    throw new Error(previous.error || '代理设置由其他扩展或系统策略控制');
   }
-  await refreshAllActiveTabBadges(state);
+  await chrome.proxy.settings.set({ value: config, scope: 'regular' });
+}
+
+async function restoreProxy(previous) {
+  if (previous.levelOfControl === 'controlled_by_this_extension') {
+    await chrome.proxy.settings.set({ value: previous.value, scope: 'regular' });
+  } else {
+    await chrome.proxy.settings.clear({ scope: 'regular' });
+  }
+}
+
+async function commitState(next, { initialize = false, preferencesOnly = false } = {}) {
+  const prior = cachedState;
+  const previous = await getProxyControlStatus();
+  const config = preferencesOnly && cachedConfig ? cachedConfig : buildChromeProxyConfig(next);
+  let control = previous;
+  let applied = false;
+  try {
+    if (!preferencesOnly) await validateRouting(next);
+    if (!preferencesOnly && !isEffective(config, previous)) {
+      await applyProxySettings(config, previous);
+      applied = true;
+      control = await getProxyControlStatus();
+      if (!isEffective(config, control)) throw new Error(control.error || 'Chrome 未应用所选代理配置');
+    }
+    if (!initialize) await saveState(next);
+    if (!preferencesOnly) routingError = '';
+    cachedState = next;
+    cachedConfig = config;
+  } catch (err) {
+    let reason = err.message;
+    if (applied) {
+      try {
+        await restoreProxy(previous);
+      } catch (rollbackError) {
+        reason += `，恢复旧配置失败：${rollbackError.message}`;
+      }
+    }
+    await appendError({ error: '保存或应用代理设置失败', details: reason, fatal: true }).catch(console.error);
+    throw new Error(reason);
+  }
+  if (!preferencesOnly) {
+    badgeStatus = stateIsEffective(next, control);
+    await refreshAllActiveTabBadges(next);
+  }
+  if (initialize || prior?.mode !== next.mode || prior?.settings.enableContextMenu !== next.settings.enableContextMenu) {
+    await syncContextMenus(next);
+  }
+  control.effective = stateIsEffective(next, control);
+  return { ok: true, state: next, proxyControl: control };
 }
 
 async function updateBadgeForTab(tabId, url, state) {
   if (typeof tabId !== 'number' || tabId < 0) return;
+  if (badgeStatus === null) {
+    const status = await getProxyControlStatus();
+    if (state === cachedState) badgeStatus = stateIsEffective(state, status);
+  }
+  if (state !== cachedState) return;
 
   const result = evaluateUrl(state, url || '');
   let text = '';
   let color = '#64748b';
   let title = 'ProxyPilot 代理管家';
 
-  if (state.mode === MODES.SYSTEM) {
+  if (!badgeStatus) {
+    text = '!';
+    color = '#dc2626';
+    title = 'ProxyPilot · 配置未生效，请查看诊断';
+  } else if (state.mode === MODES.SYSTEM) {
     text = '系';
     color = '#64748b';
     title = 'ProxyPilot · 系统代理';
@@ -141,16 +270,21 @@ function syncContextMenus(state) {
         title: 'ProxyPilot 代理管家',
         contexts: ['page', 'action'],
       });
+      const switchMode = state.mode === MODES.DIRECT || state.mode === MODES.SYSTEM;
+      const switchHint = state.mode === MODES.SYSTEM
+        ? '（退出系统代理，启用分流规则，默认直连）'
+        : '（启用分流规则，默认直连）';
       chrome.contextMenus.create({
-        id: MENU_PROXY_SITE,
+        id: `${MENU_PROXY_SITE}_${state.mode}`,
         parentId: MENU_ROOT,
-        title: '将当前网站主域名设为走代理',
+        title: '将当前网站主域名设为走代理' + (switchMode ? switchHint : ''),
         contexts: ['page'],
       });
       chrome.contextMenus.create({
-        id: MENU_DIRECT_SITE,
+        id: `${MENU_DIRECT_SITE}_${state.mode}`,
         parentId: MENU_ROOT,
-        title: '将当前网站主域名设为直连',
+        title: '将当前网站主域名设为直连' + (state.mode === MODES.SYSTEM ? switchHint : ''),
+        enabled: state.mode !== MODES.DIRECT,
         contexts: ['page'],
       });
       chrome.contextMenus.create({
@@ -167,36 +301,26 @@ function syncContextMenus(state) {
 }
 
 async function initializeExtension() {
-  const stored = await chrome.storage.local.get(STORAGE_KEY);
-  let state;
-  if (!stored[STORAGE_KEY]) {
-    state = createDefaultState();
-    await saveState(state);
-  } else {
-    state = normalizeState(stored[STORAGE_KEY]);
+  const state = await getState();
+  const unknown = state.bypassList.filter(entry => !parseBypass(entry));
+  if (unknown.length) {
+    await appendError({ error: '已保留未识别的旧白名单条目，请核对', details: unknown.join('、') });
   }
-  cachedState = state;
-  await applyProxySettings(state);
-  await syncContextMenus(state);
+  await commitState(state, { initialize: true });
 }
 
-chrome.runtime.onInstalled.addListener(() => {
-  initializeExtension();
-});
+chrome.runtime.onInstalled.addListener(() => enqueue(initializeExtension).catch(console.error));
+chrome.runtime.onStartup.addListener(() => enqueue(initializeExtension).catch(console.error));
 
-chrome.runtime.onStartup.addListener(() => {
-  initializeExtension();
-});
-
-chrome.storage.onChanged.addListener(async (changes, areaName) => {
-  if (areaName !== 'local' || !changes[STORAGE_KEY]) return;
-  const next = normalizeState(changes[STORAGE_KEY].newValue);
-  const prevEnableMenu = cachedState?.settings?.enableContextMenu;
-  cachedState = next;
-  await applyProxySettings(next);
-  if (prevEnableMenu !== next.settings?.enableContextMenu) {
-    await syncContextMenus(next);
-  }
+chrome.proxy.settings.onChange?.addListener(async () => {
+  await writes;
+  const state = await getState();
+  const status = await getProxyControlStatus();
+  if (state !== cachedState) return;
+  const effective = stateIsEffective(state, status);
+  if (effective === badgeStatus) return;
+  badgeStatus = effective;
+  await refreshAllActiveTabBadges(state);
 });
 
 chrome.tabs.onActivated.addListener(async ({ tabId }) => {
@@ -215,7 +339,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 });
 
 chrome.proxy.onProxyError.addListener((details) => {
-  appendError(details);
+  appendError(details).catch(console.error);
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
@@ -224,32 +348,54 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     return;
   }
 
-  if (info.menuItemId !== MENU_PROXY_SITE && info.menuItemId !== MENU_DIRECT_SITE) {
-    return;
-  }
+  const expectedMode = Object.values(MODES).find(mode =>
+    info.menuItemId === `${MENU_PROXY_SITE}_${mode}` || info.menuItemId === `${MENU_DIRECT_SITE}_${mode}`);
+  if (!expectedMode) return;
 
   const url = tab?.url || info.pageUrl || '';
   const parsed = parseUrlInfo(url);
   if (!parsed.manageable) return;
 
-  const state = await getState();
-  const action = info.menuItemId === MENU_PROXY_SITE ? RULE_ACTIONS.PROXY : RULE_ACTIONS.DIRECT;
+  const action = info.menuItemId === `${MENU_PROXY_SITE}_${expectedMode}` ? RULE_ACTIONS.PROXY : RULE_ACTIONS.DIRECT;
   const targetHost = parsed.baseDomain || parsed.host;
   const matchType = parsed.isIp ? RULE_TYPES.EXACT : RULE_TYPES.DOMAIN;
-  const { state: nextState } = upsertSiteRule(state, {
-    targetHost,
-    matchType,
-    action,
-    proxyId: null,
-  });
-
-  cachedState = await saveState(nextState);
-  await applyProxySettings(cachedState);
-
-  if (cachedState.settings?.autoReloadOnToggle && tab?.id) {
-    chrome.tabs.reload(tab.id);
-  }
+  await enqueue(() => quickSiteAction({ targetHost, matchType, action, expectedMode, tabId: tab?.id, tabUrl: url }))
+    .catch(err => appendError({ error: '快捷切换失败', details: err.message }));
 });
+
+async function quickSiteAction(message) {
+  const state = await getState();
+  const { operation, targetHost, matchType, action, tabId, tabUrl } = message;
+  if (message.expectedMode && message.expectedMode !== state.mode) throw new Error('工作模式已变化，请重新操作');
+  if (state.mode === MODES.SYSTEM && operation !== 'remove' && !message.expectedMode) {
+    throw new Error('请确认退出系统代理并启用智能分流');
+  }
+  const host = parseUrlInfo(tabUrl).host || canonicalHost(targetHost);
+  if (action === RULE_ACTIONS.PROXY && implicitBypass(host, isWindows)) {
+    throw new Error('Chrome 对此地址内置直连，无法通过网站规则启用代理');
+  }
+  if (action === RULE_ACTIONS.PROXY && message.proxyId && !state.proxies.some(p => p.id === message.proxyId)) {
+    throw new Error('指定的代理节点已删除，请重新选择');
+  }
+  const result = operation === 'remove'
+    ? removeSiteRule(state, targetHost, matchType)
+    : upsertSiteRule(state, { targetHost, matchType, action, proxyId: message.proxyId });
+  if (result.conflict) throw new Error(`请先调整直连白名单中的 ${result.conflict}`);
+  const evaluation = tabUrl ? evaluateUrl(result.state, tabUrl) : null;
+  if (operation !== 'remove' && evaluation && evaluation.route !== action) {
+    throw new Error(evaluation.matchedBypass ? `请先调整直连白名单中的 ${evaluation.matchedBypass}` : '请先配置代理节点');
+  }
+  if (!result.changed) {
+    const proxyControl = await getProxyControlStatus();
+    proxyControl.effective = stateIsEffective(state, proxyControl);
+    return { ok: true, state, proxyControl, changed: false, evaluation };
+  }
+  const saved = await commitState(result.state);
+  if (saved.state.settings.autoReloadOnToggle && typeof tabId === 'number') {
+    await chrome.tabs.reload(tabId).catch(console.error);
+  }
+  return { ...saved, changed: true, switchedMode: Boolean(result.switchedMode), evaluation };
+}
 
 // Proxy authentication handler for proxies configured with username/password
 if (chrome.webRequest?.onAuthRequired) {
@@ -272,30 +418,16 @@ if (chrome.webRequest?.onAuthRequired) {
         authAttempts.delete(firstKey);
       }
 
-      getState()
-        .then((state) => {
-          const challengerHost = String(details.challenger?.host || '').toLowerCase();
-          const challengerPort = Number(details.challenger?.port || 0);
-          const matched = (state.proxies || []).find(
-            (p) =>
-              p.username &&
-              p.host.toLowerCase() === challengerHost &&
-              Number(p.port) === challengerPort
-          );
-          if (matched) {
-            asyncCallback({
-              authCredentials: {
-                username: matched.username,
-                password: matched.password || '',
-              },
-            });
-          } else {
-            asyncCallback({});
-          }
-        })
-        .catch(() => {
-          asyncCallback({});
-        });
+      enqueue(async () => {
+        const [state, control] = await Promise.all([getState(), getProxyControlStatus()]);
+        const challengerHost = canonicalHost(details.challenger?.host);
+        const challengerPort = Number(details.challenger?.port || 0);
+        const matched = evaluateUrl(state, details.url).proxy;
+        if (!stateIsEffective(state, control) || !matched?.username || matched.scheme.startsWith('socks') ||
+            matched.host !== challengerHost || matched.port !== challengerPort) return {};
+        await chrome.storage.session.set({ [authEndpoint(matched)]: await identityDigest(matched) });
+        return { authCredentials: { username: matched.username, password: matched.password || '' } };
+      }).then(asyncCallback, () => asyncCallback({}));
     },
     { urls: ['<all_urls>'] },
     ['asyncBlocking']
@@ -306,6 +438,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     switch (message?.type) {
       case 'GET_STATUS': {
+        await writes;
         const [state, proxyControl, errors, tabs] = await Promise.all([
           getState(),
           getProxyControlStatus(),
@@ -316,47 +449,33 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           ? { id: tabs[0].id, url: tabs[0].url || '', title: tabs[0].title || '' }
           : null;
         const evaluation = activeTab ? evaluateUrl(state, activeTab.url) : null;
+        proxyControl.effective = stateIsEffective(state, proxyControl);
+        if (routingError) proxyControl.error = routingError;
         sendResponse({ ok: true, state, proxyControl, errors, activeTab, evaluation });
         return;
       }
 
       case 'SAVE_STATE': {
-        const next = await saveState(message.state);
-        cachedState = next;
-        await applyProxySettings(next);
-        await syncContextMenus(next);
-        const proxyControl = await getProxyControlStatus();
-        sendResponse({ ok: true, state: next, proxyControl });
+        sendResponse(await enqueue(async () => {
+          await getState();
+          return commitState(parseConfig(message.state));
+        }));
+        return;
+      }
+
+      case 'CHANGE_CONFIG': {
+        sendResponse(await enqueue(async () => {
+          const state = await getState();
+          const next = changeConfig(state, message.change);
+          const preferencesOnly = message.change.type === 'SET_PREFERENCES';
+          const saved = await commitState(preferencesOnly ? next : parseConfig(next, state.bypassList), { preferencesOnly });
+          return { ...saved, added: next.rules.length - state.rules.length };
+        }));
         return;
       }
 
       case 'QUICK_SITE_ACTION': {
-        const state = await getState();
-        const { operation, targetHost, matchType, action, proxyId, tabId, tabUrl } = message;
-        let result;
-        if (operation === 'remove') {
-          result = removeSiteRule(state, targetHost, matchType || null);
-        } else {
-          result = upsertSiteRule(state, {
-            targetHost,
-            matchType: matchType || RULE_TYPES.DOMAIN,
-            action,
-            proxyId: proxyId ?? null,
-          });
-        }
-        const saved = await saveState(result.state);
-        cachedState = saved;
-        await applyProxySettings(saved);
-        if (saved.settings?.autoReloadOnToggle && typeof tabId === 'number') {
-          chrome.tabs.reload(tabId);
-        }
-        const evaluation = tabUrl ? evaluateUrl(saved, tabUrl) : null;
-        sendResponse({
-          ok: true,
-          state: saved,
-          switchedMode: Boolean(result.switchedMode),
-          evaluation,
-        });
+        sendResponse(await enqueue(() => quickSiteAction(message)));
         return;
       }
 

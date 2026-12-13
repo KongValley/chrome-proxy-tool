@@ -1,0 +1,227 @@
+import { MODES, RULE_ACTIONS, SCHEMA_VERSION, normalizeState } from './defaults.js';
+import { normalizePattern, validateProxy, validateRule } from './domain.js';
+import { normalizeBypass } from './hosts.js';
+
+function requireValid(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function validateBypass(entries, existing) {
+  requireValid(Array.isArray(entries), '直连白名单格式错误');
+  const retained = new Set(existing);
+  for (const entry of entries) {
+    requireValid(typeof entry === 'string' && (retained.has(entry) || normalizeBypass(entry)),
+      `无效的白名单条目 ${entry}`);
+  }
+}
+
+function validateIds(items, label) {
+  const ids = new Set();
+  for (const item of items) {
+    const id = item?.id;
+    requireValid(typeof id === 'string' && id.trim() && id === id.trim() && !ids.has(id),
+      `${label} ID 为空或重复`);
+    ids.add(id);
+  }
+  return ids;
+}
+
+export function parseConfig(raw, existingBypass = []) {
+  requireValid(raw?.version === SCHEMA_VERSION, '配置文件版本缺失或不受支持');
+  requireValid(Object.values(MODES).includes(raw.mode), '无效的工作模式');
+  requireValid(Object.values(RULE_ACTIONS).includes(raw.autoDefaultAction), '无效的默认策略');
+  requireValid(Array.isArray(raw.proxies) && Array.isArray(raw.rules), '配置缺少代理节点或规则列表');
+  requireValid(typeof raw.settings?.enableContextMenu === 'boolean' &&
+    typeof raw.settings?.autoReloadOnToggle === 'boolean', '偏好设置格式错误');
+  validateBypass(raw.bypassList, existingBypass);
+  const ids = validateIds(raw.proxies, '代理节点');
+  validateIds(raw.rules, '规则');
+  requireValid(ids.size ? ids.has(raw.activeProxyId) : raw.activeProxyId === null, '默认代理节点无效');
+  for (const proxy of raw.proxies) {
+    const check = validateProxy(proxy);
+    requireValid(check.valid, check.error);
+    requireValid(typeof proxy.name === 'string' && typeof proxy.host === 'string' &&
+      Number.isInteger(proxy.port) && typeof (proxy.username ?? '') === 'string' &&
+      typeof (proxy.password ?? '') === 'string', '代理节点字段类型错误');
+  }
+  for (const rule of raw.rules) {
+    requireValid(typeof rule.pattern === 'string' && typeof rule.enabled === 'boolean' &&
+      typeof (rule.note ?? '') === 'string', '规则字段类型错误');
+    const check = validateRule({ ...rule, pattern: normalizePattern(rule.pattern, rule.type) });
+    requireValid(check.valid, check.error);
+    requireValid(rule.proxyId == null || ids.has(rule.proxyId), `规则 ${rule.pattern} 指定的代理不存在`);
+  }
+  const state = normalizeState(raw);
+  validateProxyDependencies(state);
+  return state;
+}
+
+export function validateProxyDependencies(state) {
+  if (state.proxies.length) return;
+  requireValid(state.mode !== MODES.GLOBAL, '全局代理需要至少一个代理节点');
+  requireValid(state.autoDefaultAction !== RULE_ACTIONS.PROXY, '默认走代理需要至少一个节点，请先将默认策略改为直连');
+  requireValid(!state.rules.some(r => r.enabled && r.action === RULE_ACTIONS.PROXY),
+    '启用中的代理规则需要至少一个节点，请先停用或修改这些规则');
+}
+
+// Compare related fields together so credentials cannot be applied to a changed server.
+export function editChange(type, original, draft) {
+  const isRule = type === 'EDIT_RULE';
+  const groups = isRule
+    ? [['type', 'pattern'], ['action', 'proxyId'], ['note'], ['enabled']]
+    : [['scheme', 'host', 'port', 'username', 'password'], ['name'], ['color']];
+  const item = { id: original.id };
+  const expected = {};
+  for (const group of groups) {
+    const changed = group.filter(key => Object.hasOwn(draft, key) && draft[key] !== original[key]);
+    if (!changed.length) continue;
+    for (const key of changed) item[key] = draft[key];
+    for (const key of group) expected[key] = original[key];
+  }
+  return { type, [isRule ? 'rule' : 'proxy']: item, expected };
+}
+
+function updateItem(items, item, expected = {}) {
+  const current = items.find(other => other.id === item.id);
+  requireValid(current, '列表已经更新，请重新选择要编辑的项目');
+  for (const [field, value] of Object.entries(expected)) {
+    requireValid(current[field] === value || (Object.hasOwn(item, field) && current[field] === item[field]),
+      '其他页面已修改相同或关联字段，草稿已保留，请核对最新记录');
+  }
+  return items.map(other => other === current ? { ...other, ...item } : other);
+}
+
+export function deletionImpact(state, id) {
+  const isDefault = state.activeProxyId === id;
+  const affected = state.rules.filter(rule => rule.proxyId === id ||
+    (isDefault && !rule.proxyId && rule.action === RULE_ACTIONS.PROXY));
+  return {
+    isDefault,
+    rules: affected.map(rule => [rule.id, rule.type, rule.pattern, rule.action, rule.proxyId, rule.enabled]),
+  };
+}
+
+function deleteProxy(state, change) {
+  const { id, replacementId, impact } = change;
+  const remaining = state.proxies.filter(proxy => proxy.id !== id);
+  requireValid(remaining.length !== state.proxies.length, '代理节点已删除');
+  const current = deletionImpact(state, id);
+  if (!remaining.length) validateProxyDependencies({ ...state, proxies: [] });
+  if (impact || current.isDefault || current.rules.length) {
+    requireValid(JSON.stringify(impact) === JSON.stringify(current), '节点关联已变更，请重新确认删除');
+  }
+  if (remaining.length && (current.isDefault || current.rules.length)) {
+    const replacement = remaining.find(proxy => proxy.id === replacementId);
+    requireValid(replacement, '请选择可用的替代节点');
+    if (change.replacement) {
+      requireValid(Object.keys(replacement).every(key => replacement[key] === change.replacement[key]),
+        '替代节点已修改，请重新确认删除');
+    }
+  }
+  return {
+    ...state, proxies: remaining,
+    activeProxyId: current.isDefault ? replacementId ?? null : state.activeProxyId,
+    rules: state.rules.map(rule => rule.proxyId === id ? { ...rule, proxyId: replacementId ?? null } : rule),
+  };
+}
+
+export function planImport(existing, incoming) {
+  const key = rule => `${rule.type}|${rule.pattern}`;
+  const byTarget = new Map();
+  for (const rule of existing) {
+    const target = key(rule);
+    if (!byTarget.has(target) || !byTarget.get(target).enabled) byTarget.set(target, rule);
+  }
+  const seen = new Set();
+  const insert = [];
+  const conflicts = [];
+  const snapshot = [];
+  let duplicates = 0;
+  let actionConflicts = 0;
+  let proxyConflicts = 0;
+  for (const rule of incoming) {
+    const target = key(rule);
+    // parseBatchLines puts @@ exceptions first.
+    if (seen.has(target)) continue;
+    seen.add(target);
+    const prior = byTarget.get(target);
+    if (!prior) {
+      insert.push(rule);
+      continue;
+    }
+    snapshot.push([target, prior.id, prior.action, prior.proxyId, prior.enabled]);
+    if (prior.action !== rule.action || !prior.enabled) actionConflicts++;
+    else if (prior.proxyId !== rule.proxyId) proxyConflicts++;
+    else {
+      duplicates++;
+      continue;
+    }
+    conflicts.push({ prior, rule });
+  }
+  return { insert, conflicts, duplicates, actionConflicts, proxyConflicts, snapshot };
+}
+
+function importRules(state, change) {
+  const plan = planImport(state.rules, change.rules);
+  if (change.snapshot || plan.conflicts.length) {
+    requireValid(JSON.stringify(plan.snapshot) === JSON.stringify(change.snapshot),
+      '已有规则已变化，请重新核对导入预览');
+  }
+  if (!plan.conflicts.length || change.resolution === 'skip') {
+    return { ...state, rules: [...plan.insert, ...state.rules] };
+  }
+  requireValid(change.resolution === 'replace', '请选择如何处理冲突规则');
+  const replaced = new Set(plan.conflicts.map(({ prior }) => prior.id));
+  const incoming = new Map(plan.insert.map(rule => [rule, rule]));
+  for (const { prior, rule } of plan.conflicts) {
+    incoming.set(rule, { ...prior, action: rule.action, proxyId: rule.proxyId, enabled: true });
+  }
+  const updated = change.rules.map(rule => incoming.get(rule)).filter(Boolean);
+  return { ...state, rules: [...updated, ...state.rules.filter(rule => !replaced.has(rule.id))] };
+}
+
+// Apply each command to the latest committed state, including changes from other pages.
+export function changeConfig(state, change) {
+  const { rules, proxies } = state;
+  switch (change.type) {
+    case 'SET_MODE':
+      return { ...state, mode: change.mode };
+    case 'SET_DEFAULT_ACTION':
+      return { ...state, autoDefaultAction: change.action };
+    case 'SET_ACTIVE_PROXY':
+      return { ...state, activeProxyId: change.id };
+    case 'SET_PREFERENCES':
+      requireValid(Object.entries(change.settings).every(([key, value]) =>
+        Object.hasOwn(state.settings, key) && typeof value === 'boolean'), '偏好设置格式错误');
+      return { ...state, settings: { ...state.settings, ...change.settings } };
+    case 'SET_BYPASS':
+      requireValid(JSON.stringify(state.bypassList) === JSON.stringify(change.original),
+        '其他页面已修改白名单，请重新加载后核对');
+      return { ...state, bypassList: change.entries };
+    case 'ADD_RULES':
+      if (change.deduplicate) return importRules(state, change);
+      return { ...state, rules: [...change.rules, ...rules] };
+    case 'EDIT_RULE':
+      return { ...state, rules: updateItem(rules, change.rule, change.expected) };
+    case 'DELETE_RULE':
+      return { ...state, rules: rules.filter(r => r.id !== change.id) };
+    case 'CLEAR_RULES':
+      return { ...state, rules: [] };
+    case 'MOVE_RULE': {
+      const index = rules.findIndex(r => r.id === change.id);
+      const target = index + change.delta;
+      if (index < 0 || target < 0 || target >= rules.length) return state;
+      const reordered = [...rules];
+      reordered.splice(target, 0, ...reordered.splice(index, 1));
+      return { ...state, rules: reordered };
+    }
+    case 'EDIT_PROXY':
+      return { ...state, proxies: updateItem(proxies, change.proxy, change.expected) };
+    case 'ADD_PROXY':
+      return { ...state, proxies: [...proxies, change.proxy], activeProxyId: state.activeProxyId || change.proxy.id };
+    case 'DELETE_PROXY':
+      return deleteProxy(state, change);
+    default:
+      throw new Error('未知配置操作');
+  }
+}

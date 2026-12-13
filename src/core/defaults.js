@@ -1,3 +1,5 @@
+import { canonicalHost, normalizeBypass, normalizePattern } from './hosts.js';
+
 export const SCHEMA_VERSION = 1;
 
 export const MODES = Object.freeze({
@@ -77,9 +79,9 @@ export function createDefaultState() {
 
 export function sanitizeProxy(raw, fallbackIndex = 0) {
   if (!raw || typeof raw !== 'object') return null;
-  const host = String(raw.host ?? '').trim();
+  const host = canonicalHost(raw.host);
   const port = Number(raw.port);
-  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  if (!host || host.includes('*') || !Number.isInteger(port) || port < 1 || port > 65535) return null;
   const scheme = PROXY_SCHEMES.includes(raw.scheme) ? raw.scheme : 'http';
   const color = typeof raw.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.color)
     ? raw.color
@@ -99,10 +101,10 @@ export function sanitizeProxy(raw, fallbackIndex = 0) {
 
 export function sanitizeRule(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  const pattern = String(raw.pattern ?? '').trim();
-  if (!pattern) return null;
   const validTypes = Object.values(RULE_TYPES);
   const type = validTypes.includes(raw.type) ? raw.type : RULE_TYPES.DOMAIN;
+  const pattern = normalizePattern(raw.pattern, type);
+  if (!pattern) return null;
   const action = raw.action === RULE_ACTIONS.DIRECT ? RULE_ACTIONS.DIRECT : RULE_ACTIONS.PROXY;
 
   return {
@@ -149,7 +151,8 @@ export function normalizeState(raw) {
     : [];
 
   const bypassList = Array.isArray(raw.bypassList)
-    ? [...new Set(raw.bypassList.map((s) => String(s ?? '').trim()).filter(Boolean))]
+    ? [...new Set(raw.bypassList.filter(value => typeof value === 'string')
+        .map(value => normalizeBypass(value) || value.trim()).filter(Boolean))]
     : [...DEFAULT_BYPASS_LIST];
 
   const settings = {

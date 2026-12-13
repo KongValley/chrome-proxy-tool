@@ -6,8 +6,10 @@ import {
   RULE_TYPES,
   createDefaultState,
   generateId,
-  normalizeState,
 } from '../core/defaults.js';
+import { deletionImpact, editChange, parseConfig, planImport, validateProxyDependencies } from '../core/config.js';
+import { parseBypass } from '../core/hosts.js';
+import { STORAGE_KEY } from '../core/storage.js';
 import {
   normalizePattern,
   parseBatchLines,
@@ -41,10 +43,17 @@ const CONTROL_LABELS = {
 let state = null;
 let proxyControl = null;
 let errorLogs = [];
-let editingRuleId = null;
-let editingProxyId = null;
+let editingRule = null;
+let editingProxy = null;
+let batchPlan = null;
 let selectedProxyColor = PROXY_COLORS[0];
 let toastTimer = null;
+let pageIndex = 0;
+const PAGE_SIZE = 50;
+let activeTab = 'rules';
+let bypassOriginal = null;
+let refreshId = 0;
+let pendingChanges = 0;
 
 const $ = (id) => document.getElementById(id);
 
@@ -53,7 +62,7 @@ function showToast(msg) {
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  toastTimer = setTimeout(() => el.classList.remove('show'), msg.length > 24 ? 6000 : 2200);
 }
 
 async function sendBg(payload) {
@@ -62,17 +71,32 @@ async function sendBg(payload) {
   return res;
 }
 
-async function persistState(nextState, toastMsg = '') {
-  const res = await sendBg({ type: 'SAVE_STATE', state: nextState });
-  state = res.state;
-  proxyControl = res.proxyControl;
-  renderAll();
-  if (toastMsg) showToast(toastMsg);
+async function persistChange(change, toastMsg = '') {
+  pendingChanges++;
+  try {
+    const payload = change.type === 'SAVE_STATE' ? change : { type: 'CHANGE_CONFIG', change };
+    const res = await sendBg(payload);
+    if (change.type === 'SET_BYPASS' || change.type === 'SAVE_STATE') bypassOriginal = null;
+    if (change.type === 'SAVE_STATE') {
+      resetRuleForm();
+      resetProxyForm();
+    }
+    await refreshDiagnostics().catch(err => showToast(err.message));
+    if (toastMsg) showToast(toastMsg);
+    return res;
+  } catch (err) {
+    await refreshDiagnostics().catch(console.error);
+    showToast(`保存失败：${err.message}`);
+    return null;
+  } finally {
+    pendingChanges--;
+  }
 }
 
 function switchTab(tabName) {
   const valid = ['rules', 'proxies', 'diagnostics', 'settings'];
   const target = valid.includes(tabName) ? tabName : 'rules';
+  activeTab = target;
   document.querySelectorAll('.nav-item').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.tab === target);
   });
@@ -82,9 +106,8 @@ function switchTab(tabName) {
   if (location.hash !== `#${target}`) {
     history.replaceState(null, '', `#${target}`);
   }
-  if (target === 'diagnostics') {
-    refreshDiagnostics();
-  }
+  if (target === 'diagnostics') refreshDiagnostics().catch(err => showToast(err.message));
+  else renderAll();
 }
 
 function populateProxyDropdowns() {
@@ -104,7 +127,12 @@ function populateProxyDropdowns() {
       opt.textContent = `${p.name} (${p.scheme.toUpperCase()} ${p.host}:${p.port})`;
       select.appendChild(opt);
     }
-    if (prevVal && [...select.options].some((o) => o.value === prevVal)) {
+    if (prevVal) {
+      if (![...select.options].some(o => o.value === prevVal)) {
+        const missing = new Option('所选节点已删除，请重新选择', prevVal);
+        missing.disabled = true;
+        select.add(missing);
+      }
       select.value = prevVal;
     }
   }
@@ -119,10 +147,12 @@ function renderSidebarAndBanners() {
   errBadge.textContent = String(errorLogs.length);
   errBadge.classList.toggle('hidden', errorLogs.length === 0);
 
-  const conflict = Boolean(proxyControl?.controlledByOther);
+  const conflict = !proxyControl?.effective;
   $('globalConflictAlert').classList.toggle('hidden', !conflict);
   if (conflict) {
-    $('conflictLevelText').textContent = proxyControl.levelOfControl || 'unknown';
+    $('conflictLevelText').textContent = proxyControl?.controlledByOther
+      ? 'Chrome 代理设置由其他扩展或系统策略控制。'
+      : proxyControl?.error || 'Chrome 当前使用的代理配置与已保存配置不一致，请查看诊断。';
   }
 }
 
@@ -133,6 +163,7 @@ function renderRulesTab() {
   });
 
   populateProxyDropdowns();
+  if (!$('batchModal').classList.contains('hidden')) updateBatchPreview();
   $('ruleProxyWrap').classList.toggle('hidden', $('ruleAction').value === RULE_ACTIONS.DIRECT);
 
   const search = $('ruleSearchInput').value.trim().toLowerCase();
@@ -152,6 +183,12 @@ function renderRulesTab() {
       return true;
     });
 
+  const pages = Math.ceil(filtered.length / PAGE_SIZE);
+  pageIndex = Math.max(0, Math.min(pageIndex, pages - 1));
+  $('rulePages').classList.toggle('hidden', pages <= 1);
+  $('pageInfo').textContent = `${pageIndex + 1} / ${pages}`;
+  $('prevPage').disabled = pageIndex === 0;
+  $('nextPage').disabled = pageIndex >= pages - 1;
   if (filtered.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
@@ -165,7 +202,7 @@ function renderRulesTab() {
   const proxyById = new Map(state.proxies.map((p) => [p.id, p]));
   const activeProxy = proxyById.get(state.activeProxyId) || state.proxies[0] || null;
 
-  for (const { rule, index } of filtered) {
+  for (const { rule, index } of filtered.slice(pageIndex * PAGE_SIZE, (pageIndex + 1) * PAGE_SIZE)) {
     const row = document.createElement('div');
     row.className = `rule-row${rule.enabled === false ? ' disabled' : ''}`;
 
@@ -176,10 +213,7 @@ function renderRulesTab() {
     cb.type = 'checkbox';
     cb.checked = rule.enabled !== false;
     cb.addEventListener('change', () => {
-      const nextRules = state.rules.map((r) =>
-        r.id === rule.id ? { ...r, enabled: cb.checked } : r
-      );
-      persistState({ ...state, rules: nextRules });
+      persistChange(editChange('EDIT_RULE', rule, { enabled: cb.checked }));
     });
     const slider = document.createElement('span');
     slider.className = 'switch-slider';
@@ -232,14 +266,14 @@ function renderRulesTab() {
     btnUp.title = '上移优先级';
     btnUp.textContent = '↑';
     btnUp.disabled = index === 0;
-    btnUp.addEventListener('click', () => moveRule(index, index - 1));
+    btnUp.addEventListener('click', () => persistChange({ type: 'MOVE_RULE', id: rule.id, delta: -1 }));
 
     const btnDown = document.createElement('button');
     btnDown.className = 'icon-btn';
     btnDown.title = '下移优先级';
     btnDown.textContent = '↓';
     btnDown.disabled = index === state.rules.length - 1;
-    btnDown.addEventListener('click', () => moveRule(index, index + 1));
+    btnDown.addEventListener('click', () => persistChange({ type: 'MOVE_RULE', id: rule.id, delta: 1 }));
 
     const btnEdit = document.createElement('button');
     btnEdit.className = 'btn btn-ghost btn-sm';
@@ -251,9 +285,8 @@ function renderRulesTab() {
     btnDel.style.color = 'var(--danger)';
     btnDel.textContent = '删除';
     btnDel.addEventListener('click', () => {
-      if (editingRuleId === rule.id) resetRuleForm();
-      const nextRules = state.rules.filter((r) => r.id !== rule.id);
-      persistState({ ...state, rules: nextRules }, '已删除规则');
+      if (editingRule?.id === rule.id) resetRuleForm();
+      persistChange({ type: 'DELETE_RULE', id: rule.id }, '已删除规则');
     });
 
     actions.append(btnUp, btnDown, btnEdit, btnDel);
@@ -262,16 +295,8 @@ function renderRulesTab() {
   }
 }
 
-function moveRule(fromIdx, toIdx) {
-  if (toIdx < 0 || toIdx >= state.rules.length) return;
-  const nextRules = [...state.rules];
-  const [item] = nextRules.splice(fromIdx, 1);
-  nextRules.splice(toIdx, 0, item);
-  persistState({ ...state, rules: nextRules });
-}
-
 function startEditRule(rule) {
-  editingRuleId = rule.id;
+  editingRule = rule;
   $('ruleFormTitle').textContent = '编辑规则';
   $('btnSubmitRule').textContent = '保存修改';
   $('btnCancelEditRule').classList.remove('hidden');
@@ -286,7 +311,7 @@ function startEditRule(rule) {
 }
 
 function resetRuleForm() {
-  editingRuleId = null;
+  editingRule = null;
   $('ruleFormTitle').textContent = '添加新规则';
   $('btnSubmitRule').textContent = '添加规则';
   $('btnCancelEditRule').classList.add('hidden');
@@ -334,6 +359,10 @@ function runUrlTester() {
   detail.style.color = 'var(--text-secondary)';
   if (!ev.manageable) {
     detail.textContent = '请输入有效的 http/https 网址或域名';
+  } else if (ev.reason === 'implicit_bypass') {
+    detail.textContent = 'Chrome 内置直连，网站代理规则对此地址无效';
+  } else if (ev.reason === 'no_proxy_configured') {
+    detail.textContent = '缺少代理节点，请添加节点后重新测试';
   } else if (ev.matchedRule) {
     detail.textContent = `命中规则：${ev.matchedRule.pattern} (${RULE_TYPE_LABELS[ev.matchedRule.type]})`;
   } else if (ev.matchedBypass) {
@@ -368,6 +397,41 @@ function renderColorPicker() {
     });
     container.appendChild(btn);
   }
+}
+
+function confirmDeleteProxy(proxy) {
+  const impact = deletionImpact(state, proxy.id);
+  const alternatives = state.proxies.filter(item => item.id !== proxy.id);
+  const requiresReplacement = alternatives.length > 0 && (impact.isDefault || impact.rules.length > 0);
+  const dialog = $('deleteProxyDialog');
+  const select = $('replacementId');
+  select.disabled = !requiresReplacement;
+  $('replacementWrap').classList.toggle('hidden', !requiresReplacement);
+  select.replaceChildren(new Option('请选择替代节点', ''));
+  for (const item of alternatives) select.add(new Option(`${item.name} (${item.host}:${item.port})`, item.id));
+  const role = impact.isDefault ? '当前默认节点' : '非默认节点';
+  let description = `「${proxy.name}」是${role}，关联 ${impact.rules.length} 条规则。`;
+  if (requiresReplacement) description += '删除后相关流量将使用所选节点。';
+  if (!alternatives.length) {
+    try {
+      validateProxyDependencies({ ...state, proxies: [] });
+    } catch (error) {
+      showToast(description + error.message);
+      return;
+    }
+    if (impact.rules.length) description += '停用的规则将改为跟随默认节点。';
+  }
+  $('deleteProxyInfo').textContent = description;
+  dialog.returnValue = '';
+  dialog.onclose = async () => {
+    if (dialog.returnValue !== 'delete') return;
+    const saved = await persistChange({
+      type: 'DELETE_PROXY', id: proxy.id, impact, replacementId: select.value || null,
+      replacement: alternatives.find(item => item.id === select.value),
+    }, `已删除代理「${proxy.name}」`);
+    if (saved && editingProxy?.id === proxy.id) resetProxyForm();
+  };
+  dialog.showModal();
 }
 
 function renderProxiesTab() {
@@ -408,7 +472,7 @@ function renderProxiesTab() {
         defPill.textContent = '当前默认';
         badges.appendChild(defPill);
       }
-      if (proxy.username) {
+      if (proxy.username && !proxy.scheme.startsWith('socks')) {
         const authPill = document.createElement('span');
         authPill.className = 'pill pill-neutral';
         authPill.textContent = '需认证';
@@ -429,7 +493,7 @@ function renderProxiesTab() {
         btnDefault.className = 'btn btn-sm';
         btnDefault.textContent = '设为默认';
         btnDefault.addEventListener('click', () => {
-          persistState({ ...state, activeProxyId: proxy.id }, `已将「${proxy.name}」设为默认代理`);
+          persistChange({ type: 'SET_ACTIVE_PROXY', id: proxy.id }, `已将「${proxy.name}」设为默认代理`);
         });
         actions.appendChild(btnDefault);
       }
@@ -442,14 +506,7 @@ function renderProxiesTab() {
       const btnDel = document.createElement('button');
       btnDel.className = 'btn btn-sm btn-danger';
       btnDel.textContent = '删除';
-      btnDel.addEventListener('click', () => {
-        if (editingProxyId === proxy.id) resetProxyForm();
-        const nextProxies = state.proxies.filter((p) => p.id !== proxy.id);
-        const nextActive = state.activeProxyId === proxy.id
-          ? (nextProxies[0]?.id ?? null)
-          : state.activeProxyId;
-        persistState({ ...state, proxies: nextProxies, activeProxyId: nextActive }, `已删除代理「${proxy.name}」`);
-      });
+      btnDel.addEventListener('click', () => confirmDeleteProxy(proxy));
 
       actions.append(btnEdit, btnDel);
       card.append(top, endpoint, actions);
@@ -457,16 +514,27 @@ function renderProxiesTab() {
     }
   }
 
-  $('bypassTextarea').value = (state.bypassList || []).join('\n');
+  if (!bypassOriginal) $('bypassTextarea').value = state.bypassList.join('\n');
+  const unknown = state.bypassList.filter(entry => !parseBypass(entry));
+  $('bypassWarning').classList.toggle('hidden', !unknown.length);
+  $('bypassWarning').textContent = `以下旧条目已保留，暂未参与匹配，请核对：${unknown.join('、')}`;
+}
+
+function renderAuthFields() {
+  const socks = $('proxyScheme').value.startsWith('socks');
+  $('proxyAuthFields').classList.toggle('hidden', socks);
+  $('proxyUsername').disabled = socks;
+  $('proxyPassword').disabled = socks;
 }
 
 function startEditProxy(proxy) {
-  editingProxyId = proxy.id;
+  editingProxy = proxy;
   $('proxyFormTitle').textContent = `编辑代理节点 · ${proxy.name}`;
   $('btnSubmitProxy').textContent = '保存修改';
   $('btnCancelEditProxy').classList.remove('hidden');
   $('proxyName').value = proxy.name;
   $('proxyScheme').value = proxy.scheme;
+  renderAuthFields();
   $('proxyHost').value = proxy.host;
   $('proxyPort').value = String(proxy.port);
   $('proxyUsername').value = proxy.username || '';
@@ -477,12 +545,13 @@ function startEditProxy(proxy) {
 }
 
 function resetProxyForm() {
-  editingProxyId = null;
+  editingProxy = null;
   $('proxyFormTitle').textContent = '新增代理节点';
   $('btnSubmitProxy').textContent = '保存节点';
   $('btnCancelEditProxy').classList.add('hidden');
   $('proxyForm').reset();
   $('proxyScheme').value = 'http';
+  renderAuthFields();
   selectedProxyColor = PROXY_COLORS[state.proxies.length % PROXY_COLORS.length];
   renderColorPicker();
   $('proxyFormError').classList.add('hidden');
@@ -493,7 +562,9 @@ function renderDiagnosticsTab() {
   $('diagControlStatus').textContent = CONTROL_LABELS[level] || level;
   $('diagControlStatus').style.color = proxyControl?.controlledByOther ? 'var(--danger)' : 'var(--success)';
 
-  $('diagEffectiveMode').textContent = MODE_LABELS[state.mode] || state.mode;
+  const modes = { direct: '直接连接', system: '系统代理', fixed_servers: '固定代理', pac_script: 'PAC 脚本' };
+  $('diagEffectiveMode').textContent = proxyControl?.effective
+    ? MODE_LABELS[state.mode] : (modes[proxyControl?.value?.mode] || '未知');
   $('diagRuleCount').textContent = String(state.rules.filter((r) => r.enabled !== false).length);
 
   $('pacCodeBlock').textContent = generatePacScript(state);
@@ -512,7 +583,7 @@ function renderDiagnosticsTab() {
       const header = document.createElement('div');
       header.className = 'error-log-header';
       const title = document.createElement('span');
-      title.textContent = item.error;
+      title.textContent = item.count > 1 ? `${item.error}（${item.count} 次）` : item.error;
       const time = document.createElement('span');
       time.textContent = new Date(item.timestamp).toLocaleString();
       header.append(title, time);
@@ -537,17 +608,19 @@ function renderSettingsTab() {
 function renderAll() {
   if (!state) return;
   renderSidebarAndBanners();
-  renderRulesTab();
-  renderProxiesTab();
-  renderDiagnosticsTab();
-  renderSettingsTab();
-  if ($('testerUrlInput').value.trim()) {
-    runUrlTester();
+  if (activeTab === 'rules') {
+    renderRulesTab();
+    if ($('testerUrlInput').value.trim()) runUrlTester();
   }
+  if (activeTab === 'proxies') renderProxiesTab();
+  if (activeTab === 'diagnostics') renderDiagnosticsTab();
+  if (activeTab === 'settings') renderSettingsTab();
 }
 
 async function refreshDiagnostics() {
+  const request = ++refreshId;
   const res = await sendBg({ type: 'GET_STATUS' });
+  if (request !== refreshId) return;
   state = res.state;
   proxyControl = res.proxyControl;
   errorLogs = res.errors || [];
@@ -559,8 +632,12 @@ function updateBatchPreview() {
   const action = $('batchAction').value;
   const proxyId = $('batchProxyId').value || null;
   const items = parseBatchLines(text, action, proxyId);
+  const plan = planImport(state.rules, items);
+  if (JSON.stringify(batchPlan?.snapshot) !== JSON.stringify(plan.snapshot)) $('batchResolution').value = '';
+  batchPlan = plan;
+  $('batchConflictWrap').classList.toggle('hidden', !plan.conflicts.length);
   $('batchPreviewInfo').textContent = text.trim()
-    ? `识别到 ${items.length} 条有效规则，可点击确认导入。`
+    ? `新增 ${plan.insert.length} 条，重复 ${plan.duplicates} 条，动作或启用状态冲突 ${plan.actionConflicts} 条，节点冲突 ${plan.proxyConflicts} 条。`
     : '等待输入规则…';
 }
 
@@ -575,8 +652,8 @@ window.addEventListener('hashchange', () => {
 });
 
 $('sidebarModeSelect').addEventListener('change', () => {
-  persistState(
-    { ...state, mode: $('sidebarModeSelect').value },
+  persistChange(
+    { type: 'SET_MODE', mode: $('sidebarModeSelect').value },
     `已切换至${MODE_LABELS[$('sidebarModeSelect').value]}`
   );
 });
@@ -585,8 +662,8 @@ $('sidebarModeSelect').addEventListener('change', () => {
 $('defaultPolicyGroup').addEventListener('click', (e) => {
   const btn = e.target.closest('.seg-btn');
   if (!btn || btn.dataset.action === state.autoDefaultAction) return;
-  persistState(
-    { ...state, autoDefaultAction: btn.dataset.action },
+  persistChange(
+    { type: 'SET_DEFAULT_ACTION', action: btn.dataset.action },
     btn.dataset.action === RULE_ACTIONS.PROXY ? '已设为默认走代理' : '已设为默认直连'
   );
 });
@@ -606,7 +683,7 @@ $('ruleForm').addEventListener('submit', async (e) => {
   const proxyId = action === RULE_ACTIONS.PROXY ? ($('ruleProxyId').value || null) : null;
   const note = $('ruleNote').value.trim();
 
-  const candidate = { pattern, type, action, proxyId, note, enabled: true };
+  const candidate = { pattern, type, action, proxyId, note };
   const check = validateRule(candidate);
   if (!check.valid) {
     $('ruleFormError').textContent = check.error;
@@ -614,31 +691,26 @@ $('ruleForm').addEventListener('submit', async (e) => {
     return;
   }
 
-  let nextRules;
-  if (editingRuleId) {
-    nextRules = state.rules.map((r) =>
-      r.id === editingRuleId ? { ...r, ...candidate } : r
-    );
-  } else {
-    nextRules = [
-      { id: generateId('rule'), ...candidate, createdAt: Date.now() },
-      ...state.rules,
-    ];
-  }
-
-  const wasEdit = Boolean(editingRuleId);
-  resetRuleForm();
-  await persistState({ ...state, rules: nextRules }, wasEdit ? '规则已更新' : '已添加新规则');
+  const change = editingRule
+    ? editChange('EDIT_RULE', editingRule, candidate)
+    : { type: 'ADD_RULES', rules: [{ id: generateId('rule'), ...candidate, enabled: true, createdAt: Date.now() }] };
+  if (await persistChange(change, editingRule ? '规则已更新' : '已添加新规则')) resetRuleForm();
 });
 
-$('ruleSearchInput').addEventListener('input', renderRulesTab);
-$('ruleFilterAction').addEventListener('change', renderRulesTab);
+function showPage(index) {
+  pageIndex = index;
+  renderRulesTab();
+}
+$('ruleSearchInput').addEventListener('input', () => showPage(0));
+$('ruleFilterAction').addEventListener('change', () => showPage(0));
+$('prevPage').addEventListener('click', () => showPage(pageIndex - 1));
+$('nextPage').addEventListener('click', () => showPage(pageIndex + 1));
 
 $('btnClearAllRules').addEventListener('click', async () => {
   if (state.rules.length === 0) return;
   if (!confirm(`确定要清空全部 ${state.rules.length} 条分流规则吗？此操作不可撤销。`)) return;
   resetRuleForm();
-  await persistState({ ...state, rules: [] }, '已清空全部分流规则');
+  await persistChange({ type: 'CLEAR_RULES' }, '已清空全部分流规则');
 });
 
 // Tester
@@ -648,6 +720,7 @@ $('testerUrlInput').addEventListener('input', runUrlTester);
 // Batch modal
 $('btnOpenBatchModal').addEventListener('click', () => {
   populateProxyDropdowns();
+  $('batchResolution').value = '';
   $('batchModal').classList.remove('hidden');
   $('batchTextarea').focus();
   updateBatchPreview();
@@ -678,37 +751,23 @@ $('btnConfirmBatch').addEventListener('click', async () => {
     return;
   }
 
-  const existingKeys = new Set(
-    state.rules.map((r) => `${r.type}|${normalizePattern(r.pattern, r.type)}`)
-  );
-  const toInsert = [];
-  for (const item of parsed) {
-    const key = `${item.type}|${item.pattern}`;
-    if (existingKeys.has(key)) continue;
-    existingKeys.add(key);
-    toInsert.push({
-      id: generateId('rule'),
-      ...item,
-      createdAt: Date.now(),
-    });
-  }
-
-  if (toInsert.length === 0) {
-    showToast('所选规则均已存在，无需重复导入');
-    closeBatchModal();
+  const resolution = $('batchResolution').value;
+  if (batchPlan.conflicts.length && !resolution) {
+    showToast('请选择覆盖或跳过冲突规则');
     return;
   }
-
+  const { conflicts, snapshot } = batchPlan;
+  const rules = parsed.map(item => ({ id: generateId('rule'), ...item, createdAt: Date.now() }));
+  const result = await persistChange({ type: 'ADD_RULES', rules, deduplicate: true, resolution, snapshot });
+  if (!result) return;
   $('batchTextarea').value = '';
   closeBatchModal();
-  await persistState(
-    { ...state, rules: [...toInsert, ...state.rules] },
-    `成功导入 ${toInsert.length} 条新规则`
-  );
+  showToast(`新增 ${result.added} 条，${resolution === 'replace' ? '覆盖' : '跳过冲突'} ${conflicts.length} 条`);
 });
 
 // Proxy form
 $('btnCancelEditProxy').addEventListener('click', resetProxyForm);
+$('proxyScheme').addEventListener('change', renderAuthFields);
 
 $('proxyForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -717,8 +776,8 @@ $('proxyForm').addEventListener('submit', async (e) => {
     scheme: $('proxyScheme').value,
     host: $('proxyHost').value.trim(),
     port: Number($('proxyPort').value),
-    username: $('proxyUsername').value.trim(),
-    password: $('proxyPassword').value,
+    username: $('proxyUsername').disabled ? '' : $('proxyUsername').value.trim(),
+    password: $('proxyPassword').disabled ? '' : $('proxyPassword').value,
     color: selectedProxyColor,
   };
 
@@ -729,38 +788,29 @@ $('proxyForm').addEventListener('submit', async (e) => {
     return;
   }
 
-  let nextProxies;
-  let nextActiveId = state.activeProxyId;
-  const wasEdit = Boolean(editingProxyId);
-
-  if (editingProxyId) {
-    nextProxies = state.proxies.map((p) =>
-      p.id === editingProxyId ? { ...p, ...candidate } : p
-    );
-  } else {
-    const created = { id: generateId('proxy'), ...candidate };
-    nextProxies = [...state.proxies, created];
-    if (!nextActiveId) nextActiveId = created.id;
-  }
-
-  resetProxyForm();
-  await persistState(
-    { ...state, proxies: nextProxies, activeProxyId: nextActiveId },
-    wasEdit ? '代理节点已更新' : '已新增代理节点'
-  );
+  const change = editingProxy
+    ? editChange('EDIT_PROXY', editingProxy, candidate)
+    : { type: 'ADD_PROXY', proxy: { id: generateId('proxy'), ...candidate } };
+  if (await persistChange(change, editingProxy ? '代理节点已更新' : '已新增代理节点')) resetProxyForm();
 });
 
 // Bypass list
+$('bypassTextarea').addEventListener('input', () => {
+  bypassOriginal ??= state.bypassList;
+});
+
 $('btnSaveBypass').addEventListener('click', async () => {
   const entries = $('bypassTextarea')
     .value.split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean);
-  await persistState({ ...state, bypassList: [...new Set(entries)] }, '直连白名单已保存');
+  await persistChange({
+    type: 'SET_BYPASS', entries: [...new Set(entries)], original: bypassOriginal || state.bypassList,
+  }, '直连白名单已保存');
 });
 
 $('btnResetBypass').addEventListener('click', async () => {
-  await persistState({ ...state, bypassList: [...DEFAULT_BYPASS_LIST] }, '已恢复默认直连白名单');
+  await persistChange({ type: 'SET_BYPASS', entries: DEFAULT_BYPASS_LIST, original: state.bypassList }, '已恢复默认直连白名单');
 });
 
 // Diagnostics
@@ -787,16 +837,16 @@ $('btnClearErrors').addEventListener('click', async () => {
 
 // Settings & backup
 $('optAutoReload').addEventListener('change', () => {
-  persistState({
-    ...state,
-    settings: { ...state.settings, autoReloadOnToggle: $('optAutoReload').checked },
+  persistChange({
+    type: 'SET_PREFERENCES',
+    settings: { autoReloadOnToggle: $('optAutoReload').checked },
   }, '偏好设置已保存');
 });
 
 $('optContextMenu').addEventListener('change', () => {
-  persistState({
-    ...state,
-    settings: { ...state.settings, enableContextMenu: $('optContextMenu').checked },
+  persistChange({
+    type: 'SET_PREFERENCES',
+    settings: { enableContextMenu: $('optContextMenu').checked },
   }, '右键菜单设置已更新');
 });
 
@@ -823,11 +873,11 @@ $('importFileInput').addEventListener('change', async (e) => {
   try {
     const text = await file.text();
     const parsed = JSON.parse(text);
-    const normalized = normalizeState(parsed);
+    const normalized = parseConfig(parsed);
     if (!confirm(`确定要导入此配置吗？包含 ${normalized.proxies.length} 个代理节点与 ${normalized.rules.length} 条规则，将覆盖当前设置。`)) {
       return;
     }
-    await persistState(normalized, '配置导入成功');
+    await persistChange({ type: 'SAVE_STATE', state: normalized }, '配置导入成功');
   } catch (err) {
     showToast(`导入失败：${err.message}`);
   }
@@ -835,12 +885,20 @@ $('importFileInput').addEventListener('change', async (e) => {
 
 $('btnResetAll').addEventListener('click', async () => {
   if (!confirm('确定要恢复为初始默认设置吗？所有自定义规则和代理节点都将被清除。')) return;
-  resetRuleForm();
-  resetProxyForm();
-  await persistState(createDefaultState(), '已恢复初始默认设置');
+  await persistChange({ type: 'SAVE_STATE', state: createDefaultState() }, '已恢复初始默认设置');
 });
 
 // Initialize
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes[STORAGE_KEY] && !pendingChanges) {
+    refreshDiagnostics().catch(err => showToast(err.message));
+  }
+});
+
+chrome.proxy.settings.onChange.addListener(() => {
+  if (!pendingChanges) refreshDiagnostics().catch(err => showToast(err.message));
+});
+
 refreshDiagnostics()
   .then(() => {
     const initialTab = location.hash.replace(/^#/, '');

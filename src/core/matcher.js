@@ -1,5 +1,6 @@
 import { MODES, RULE_ACTIONS, RULE_TYPES, generateId } from './defaults.js';
-import { isIpv4, normalizePattern, parseUrlInfo, stripHostBrackets } from './domain.js';
+import { isIpv4, normalizePattern, pacUrl, parseUrlInfo, stripHostBrackets } from './domain.js';
+import { parseBypass } from './hosts.js';
 
 export function ipv4ToInt(ip) {
   const parts = ip.split('.').map(Number);
@@ -8,7 +9,8 @@ export function ipv4ToInt(ip) {
 
 export function isIpv4InCidr(host, cidr) {
   if (!isIpv4(host)) return false;
-  const [net, bitsStr] = cidr.split('/');
+  const [net, bitsStr, ...extra] = cidr.split('/');
+  if (extra.length || !/^\d{1,2}$/.test(bitsStr)) return false;
   if (!isIpv4(net)) return false;
   const bits = Number(bitsStr);
   if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
@@ -22,41 +24,109 @@ export function wildcardToRegExp(pattern) {
   return new RegExp(regexStr, 'i');
 }
 
-export function matchesBypassEntry(rawHost, rawEntry) {
-  const host = stripHostBrackets(rawHost).replace(/\.$/, '');
-  const entry = String(rawEntry ?? '').trim().toLowerCase();
-  if (!host || !entry) return false;
-
-  if (entry === '<local>') {
-    return !host.includes('.') && !host.includes(':');
+// These two functions are also embedded in PAC. Keep them self-contained.
+export function compileRules(rules) {
+  const domains = Object.create(null);
+  const exact = Object.create(null);
+  const expressions = [];
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i];
+    if (!rule || rule.enabled === false || !rule.pattern) continue;
+    const pattern = rule.pattern;
+    if (rule.type === 'domain' || rule.type === 'exact') {
+      const index = rule.type === 'domain' ? domains : exact;
+      const key = pattern.toLowerCase().replace(/^\[|\]$|\.$/g, '').replace(/^\.+/, '');
+      if (index[key] === undefined) index[key] = i;
+    } else if (rule.type === 'regex' || rule.type === 'wildcard') {
+      try {
+        const regex = rule.type === 'regex';
+        const re = regex ? new RegExp(pattern, 'i') : wildcardToRegExp(pattern);
+        expressions.push({ i, re, regex, useUrl: pattern.includes('/') });
+      } catch {
+        // Ignore malformed legacy expressions.
+      }
+    }
   }
-
-  const cleanEntry = stripHostBrackets(entry);
-  if (cleanEntry.includes('/')) {
-    return isIpv4InCidr(host, cleanEntry);
-  }
-
-  if (cleanEntry.startsWith('*.')) {
-    const base = cleanEntry.slice(2);
-    return host === base || host.endsWith('.' + base);
-  }
-
-  if (cleanEntry.startsWith('.')) {
-    const base = cleanEntry.slice(1);
-    return host === base || host.endsWith('.' + base);
-  }
-
-  if (cleanEntry.includes('*') || cleanEntry.includes('?')) {
-    return wildcardToRegExp(cleanEntry).test(host);
-  }
-
-  return host === cleanEntry;
+  return { domains, exact, expressions };
 }
 
-export function matchesBypassList(host, bypassList) {
+export function firstRuleIndex(index, url, host) {
+  let best = index.exact[host] ?? Infinity;
+  let suffix = host;
+  while (suffix) {
+    const candidate = index.domains[suffix];
+    if (candidate < best) best = candidate;
+    const dot = suffix.indexOf('.');
+    if (dot < 0) break;
+    suffix = suffix.slice(dot + 1);
+  }
+  for (const entry of index.expressions) {
+    if (entry.i >= best) break;
+    if (entry.regex ? entry.re.test(url) || entry.re.test(host) : entry.re.test(entry.useUrl ? url : host)) {
+      return entry.i;
+    }
+  }
+  return best;
+}
+
+const ruleIndexes = new WeakMap();
+
+export const isWindows = globalThis.navigator?.userAgentData?.platform === 'Windows' ||
+  /Windows/.test(globalThis.navigator?.userAgent || '');
+
+// Also embedded in the PAC. Chromium passes canonical IP literals, without DNS resolution.
+export function implicitBypass(host, windows) {
+  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' ||
+    host === '0.0.0.0' || host === '::' || host === '::ffff:0:0' ||
+    (windows && host === 'loopback') ||
+    (/^(127\.|169\.254\.)/.test(host) && isIpv4(host)) ||
+    /^fe[89ab][0-9a-f]:/.test(host) || /^::ffff:(a9fe|7f[0-9a-f]{2}):/.test(host);
+}
+
+export function ipv6Words(ip) {
+  const [left, right] = ip.split('::');
+  const head = left ? left.split(':') : [];
+  const tail = right ? right.split(':') : [];
+  return [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail]
+    .map(word => parseInt(word, 16));
+}
+
+export function matchBypassRule(host, rule, url) {
+  if (!host || !rule) return false;
+  if (rule.host === '<local>') return !host.includes('.') && !host.includes(':');
+  if (rule.scheme && !url.startsWith(rule.scheme)) return false;
+  if (rule.port) {
+    const parts = url.match(/^(\w+):\/\/(?:\[[^\]]+\]|[^:/?#]+)(?::(\d+))?/);
+    const ports = { http: 80, https: 443, ws: 80, wss: 443, ftp: 21 };
+    if (!parts || Number(parts[2] || ports[parts[1]]) !== rule.port) return false;
+  }
+  if (rule.bits !== undefined) {
+    if (!rule.host.includes(':')) return isIpv4InCidr(host, rule.host + '/' + rule.bits);
+    if (!host.includes(':')) return false;
+    const ip = ipv6Words(host);
+    const net = ipv6Words(rule.host);
+    for (let offset = 0; offset < rule.bits; offset += 16) {
+      const shift = Math.max(0, offset + 16 - rule.bits);
+      if ((ip[offset / 16] >> shift) !== (net[offset / 16] >> shift)) return false;
+    }
+    return true;
+  }
+  if (rule.host.includes('*') || rule.host.includes('?')) {
+    return wildcardToRegExp(rule.host).test(host) ||
+      Boolean(rule.prefix && wildcardToRegExp('*.' + rule.host).test(host));
+  }
+  return host === rule.host || Boolean(rule.prefix && host.endsWith('.' + rule.host));
+}
+
+export function matchesBypassEntry(rawHost, rawEntry, url = '') {
+  const host = stripHostBrackets(rawHost).replace(/\.$/, '');
+  return matchBypassRule(host, parseBypass(rawEntry), url);
+}
+
+export function matchesBypassList(host, bypassList, url = '') {
   if (!Array.isArray(bypassList) || !host) return null;
   for (const entry of bypassList) {
-    if (matchesBypassEntry(host, entry)) {
+    if (matchesBypassEntry(host, entry, url)) {
       return entry;
     }
   }
@@ -69,30 +139,8 @@ export function matchesRule(rule, url, rawHost) {
   const pattern = String(rule.pattern ?? '').trim();
   if (!pattern || !host) return false;
 
-  switch (rule.type) {
-    case RULE_TYPES.DOMAIN: {
-      const p = stripHostBrackets(pattern).replace(/^\.+|\.+$/g, '');
-      return host === p || host.endsWith('.' + p);
-    }
-    case RULE_TYPES.EXACT: {
-      const p = stripHostBrackets(pattern).replace(/\.$/, '');
-      return host === p;
-    }
-    case RULE_TYPES.WILDCARD: {
-      const target = pattern.includes('://') || pattern.includes('/') ? url : host;
-      return wildcardToRegExp(pattern).test(target);
-    }
-    case RULE_TYPES.REGEX: {
-      try {
-        const re = new RegExp(pattern, 'i');
-        return re.test(url) || re.test(host);
-      } catch {
-        return false;
-      }
-    }
-    default:
-      return false;
-  }
+  const target = url && URL.canParse(url) ? pacUrl(url) : url;
+  return firstRuleIndex(compileRules([rule]), target, host) === 0;
 }
 
 export function resolveProxyForRule(state, rule) {
@@ -167,14 +215,16 @@ export function evaluateUrl(state, url) {
     };
   }
 
-  const bypassMatch = matchesBypassList(info.host, state.bypassList);
-  if (bypassMatch) {
+  const target = pacUrl(info.url);
+  const implicit = implicitBypass(info.host, isWindows);
+  const bypassMatch = implicit ? null : matchesBypassList(info.host, state.bypassList, target);
+  if (implicit || bypassMatch) {
     return {
       ...info,
       mode: state.mode,
       route: 'direct',
       proxy: null,
-      reason: 'bypass_list',
+      reason: implicit ? 'implicit_bypass' : 'bypass_list',
       matchedRule: null,
       matchedBypass: bypassMatch,
       pacReturn: 'DIRECT',
@@ -208,44 +258,45 @@ export function evaluateUrl(state, url) {
   }
 
   // Auto Switch (rule-based) mode
-  for (const rule of state.rules || []) {
-    if (matchesRule(rule, info.url, info.host)) {
-      if (rule.action === RULE_ACTIONS.DIRECT) {
-        return {
-          ...info,
-          mode: state.mode,
-          route: 'direct',
-          proxy: null,
-          reason: 'rule_match',
-          matchedRule: rule,
-          matchedBypass: null,
-          pacReturn: 'DIRECT',
-        };
-      }
-      const proxy = resolveProxyForRule(state, rule);
-      if (!proxy) {
-        return {
-          ...info,
-          mode: state.mode,
-          route: 'direct',
-          proxy: null,
-          reason: 'no_proxy_configured',
-          matchedRule: rule,
-          matchedBypass: null,
-          pacReturn: 'DIRECT',
-        };
-      }
+  const rules = state.rules || [];
+  if (!ruleIndexes.has(rules)) ruleIndexes.set(rules, compileRules(rules));
+  const rule = rules[firstRuleIndex(ruleIndexes.get(rules), target, info.host)];
+  if (rule) {
+    if (rule.action === RULE_ACTIONS.DIRECT) {
       return {
         ...info,
         mode: state.mode,
-        route: 'proxy',
-        proxy,
+        route: 'direct',
+        proxy: null,
         reason: 'rule_match',
         matchedRule: rule,
         matchedBypass: null,
-        pacReturn: formatProxyDirective(proxy),
+        pacReturn: 'DIRECT',
       };
     }
+    const proxy = resolveProxyForRule(state, rule);
+    if (!proxy) {
+      return {
+        ...info,
+        mode: state.mode,
+        route: 'direct',
+        proxy: null,
+        reason: 'no_proxy_configured',
+        matchedRule: rule,
+        matchedBypass: null,
+        pacReturn: 'DIRECT',
+      };
+    }
+    return {
+      ...info,
+      mode: state.mode,
+      route: 'proxy',
+      proxy,
+      reason: 'rule_match',
+      matchedRule: rule,
+      matchedBypass: null,
+      pacReturn: formatProxyDirective(proxy),
+    };
   }
 
   // Fallback to autoDefaultAction
@@ -270,7 +321,7 @@ export function evaluateUrl(state, url) {
     mode: state.mode,
     route: 'direct',
     proxy: null,
-    reason: 'auto_default',
+    reason: state.autoDefaultAction === RULE_ACTIONS.PROXY ? 'no_proxy_configured' : 'auto_default',
     matchedRule: null,
     matchedBypass: null,
     pacReturn: 'DIRECT',
@@ -284,18 +335,28 @@ export function findExactTargetRule(rules, targetHost, matchType) {
   ) || null;
 }
 
+export function isSiteBypass(entry, pattern, matchType) {
+  if (matchType === RULE_TYPES.EXACT) return entry === pattern;
+  return entry === `*.${pattern}` || entry === `.${pattern}` || (!matchType && entry === pattern);
+}
+
 export function upsertSiteRule(state, { targetHost, matchType = RULE_TYPES.DOMAIN, action, proxyId = null }) {
   const pattern = normalizePattern(targetHost, matchType);
   if (!pattern) return { state, changed: false, switchedMode: false };
+  if (state.mode === MODES.DIRECT && action === RULE_ACTIONS.DIRECT) {
+    return { state, changed: false, switchedMode: false };
+  }
+  if (action === RULE_ACTIONS.PROXY && implicitBypass(pattern, isWindows)) {
+    return { state, changed: false, conflict: 'Chrome 内置直连' };
+  }
 
   // In GLOBAL mode, handle direct/proxy via bypassList so user intent works seamlessly
   if (state.mode === MODES.GLOBAL) {
     const bypassEntry = matchType === RULE_TYPES.DOMAIN ? `*.${pattern}` : pattern;
-    const altEntry = pattern;
     const currentBypass = [...(state.bypassList || [])];
 
     if (action === RULE_ACTIONS.DIRECT) {
-      const exists = currentBypass.some((b) => b.toLowerCase() === bypassEntry || b.toLowerCase() === altEntry);
+      const exists = currentBypass.some((b) => isSiteBypass(b.toLowerCase(), pattern, matchType));
       const nextBypass = exists ? currentBypass : [...currentBypass, bypassEntry];
       return {
         state: { ...state, bypassList: nextBypass },
@@ -305,7 +366,9 @@ export function upsertSiteRule(state, { targetHost, matchType = RULE_TYPES.DOMAI
     }
 
     // Action PROXY in global mode: remove matching bypass entries
-    const nextBypass = currentBypass.filter((b) => !matchesBypassEntry(pattern, b));
+    const nextBypass = currentBypass.filter((b) => !isSiteBypass(b.toLowerCase(), pattern, matchType));
+    const conflict = matchesBypassList(pattern, nextBypass);
+    if (conflict) return { state, changed: false, conflict };
     return {
       state: { ...state, bypassList: nextBypass },
       changed: nextBypass.length !== currentBypass.length,
@@ -351,16 +414,16 @@ export function upsertSiteRule(state, { targetHost, matchType = RULE_TYPES.DOMAI
   // only remove exact custom host bypass if present.
   let nextBypass = state.bypassList || [];
   if (action === RULE_ACTIONS.PROXY) {
-    nextBypass = nextBypass.filter((b) => {
-      const lower = b.toLowerCase();
-      return lower !== pattern && lower !== `*.${pattern}` && lower !== `.${pattern}`;
-    });
+    nextBypass = nextBypass.filter((b) => !isSiteBypass(b.toLowerCase(), pattern, matchType));
+    const conflict = matchesBypassList(pattern, nextBypass);
+    if (conflict) return { state, changed: false, conflict };
   }
 
   return {
     state: {
       ...state,
       mode: nextMode,
+      autoDefaultAction: switchedMode ? RULE_ACTIONS.DIRECT : state.autoDefaultAction,
       rules,
       bypassList: nextBypass,
     },
@@ -375,10 +438,7 @@ export function removeSiteRule(state, targetHost, matchType = null) {
 
   if (state.mode === MODES.GLOBAL) {
     const prev = state.bypassList || [];
-    const nextBypass = prev.filter((b) => {
-      const lower = b.toLowerCase();
-      return lower !== normalized && lower !== `*.${normalized}` && lower !== `.${normalized}`;
-    });
+    const nextBypass = prev.filter((b) => !isSiteBypass(b.toLowerCase(), normalized, matchType));
     return {
       state: { ...state, bypassList: nextBypass },
       changed: nextBypass.length !== prev.length,

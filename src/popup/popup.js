@@ -1,5 +1,6 @@
 import { MODES, RULE_ACTIONS, RULE_TYPES } from '../core/defaults.js';
-import { findExactTargetRule, matchesBypassList } from '../core/matcher.js';
+import { findExactTargetRule, implicitBypass, isSiteBypass, isWindows } from '../core/matcher.js';
+import { STORAGE_KEY } from '../core/storage.js';
 
 const els = {
   headerSubtitle: document.getElementById('headerSubtitle'),
@@ -38,6 +39,8 @@ let currentTab = null;
 let currentEval = null;
 let selectedScope = 'domain'; // 'domain' | 'exact'
 let toastTimer = null;
+let effective = false;
+let refreshId = 0;
 
 function showToast(msg) {
   els.toast.textContent = msg;
@@ -45,7 +48,7 @@ function showToast(msg) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     els.toast.classList.remove('show');
-  }, 2000);
+  }, msg.length > 24 ? 6000 : 2000);
 }
 
 async function sendBgMessage(payload) {
@@ -79,11 +82,12 @@ function describeReason(ev, state) {
   if (!ev || !ev.manageable) {
     return '浏览器内部页面或非 HTTP(S) 页面，无法按域名配置代理。';
   }
+  if (implicitBypass(ev.host, isWindows)) return 'Chrome 对此地址内置直连，网站代理规则无法覆盖。';
   switch (ev.reason) {
     case 'mode_direct':
-      return '当前为“直接连接”模式，所有网站均直连。点击“走代理”将自动切到智能分流。';
+      return '当前所有网站均直连。点击“走代理”将启用已有分流规则，未命中规则的网站默认直连。';
     case 'mode_system':
-      return '当前跟随操作系统代理设置。点击“走代理”将自动切到智能分流。';
+      return '当前跟随系统代理。按网站切换将退出系统代理，启用已有分流规则，默认直连。';
     case 'mode_global':
       return ev.proxy
         ? `当前为“全局代理”模式，流量经由 ${ev.proxy.name} (${ev.proxy.scheme.toUpperCase()} ${ev.proxy.host}:${ev.proxy.port})。`
@@ -171,7 +175,10 @@ function render() {
     els.siteHost.title = ev.url;
     els.siteControls.classList.remove('hidden');
 
-    if (ev.route === 'proxy') {
+    if (!effective) {
+      els.siteStatusPill.className = 'pill pill-warning';
+      els.siteStatusPill.textContent = '配置未生效';
+    } else if (ev.route === 'proxy') {
       els.siteStatusPill.className = 'pill pill-proxy';
       els.siteStatusPill.textContent = `● 走代理`;
     } else if (ev.route === 'system') {
@@ -182,7 +189,7 @@ function render() {
       els.siteStatusPill.textContent = '○ 直连';
     }
 
-    els.siteReason.textContent = describeReason(ev, state);
+    els.siteReason.textContent = effective ? describeReason(ev, state) : '请查看诊断页面中的代理控制权和错误日志。';
 
     // Scope switch (root domain vs exact subdomain)
     if (ev.canSplitSubdomain) {
@@ -200,13 +207,14 @@ function render() {
     // Highlight active route buttons
     els.btnSiteProxy.classList.toggle('is-active', ev.route === 'proxy');
     els.btnSiteDirect.classList.toggle('is-active', ev.route === 'direct');
-    els.btnSiteProxy.disabled = state.proxies.length === 0;
+    els.btnSiteProxy.disabled = state.proxies.length === 0 || implicitBypass(ev.host, isWindows);
+    els.btnSiteDirect.disabled = state.mode === MODES.DIRECT;
 
     // Show Remove button if a custom rule or bypass entry exists for selected target
     const { targetHost, matchType } = getTargetHostAndType();
     let hasRemovable = false;
     if (state.mode === MODES.GLOBAL) {
-      hasRemovable = Boolean(matchesBypassList(targetHost, state.bypassList));
+      hasRemovable = state.bypassList.some(entry => isSiteBypass(entry, targetHost, matchType));
     } else {
       hasRemovable = Boolean(findExactTargetRule(state.rules, targetHost, matchType));
     }
@@ -220,13 +228,17 @@ function render() {
 }
 
 async function loadInitialStatus() {
+  const request = ++refreshId;
   const res = await sendBgMessage({ type: 'GET_STATUS' });
+  if (request !== refreshId) return;
+  const initial = !currentState;
+  effective = res.proxyControl.effective;
   currentState = res.state;
   currentTab = res.activeTab;
   currentEval = res.evaluation;
 
   // If an exact rule already exists for this host, default scope selector to 'exact'
-  if (currentEval?.canSplitSubdomain) {
+  if (initial && currentEval?.canSplitSubdomain) {
     const exactMatch = findExactTargetRule(currentState.rules, currentEval.host, RULE_TYPES.EXACT);
     selectedScope = exactMatch ? 'exact' : 'domain';
   }
@@ -244,35 +256,49 @@ async function loadInitialStatus() {
   render();
 }
 
-async function saveAndRefresh(nextState, toastMsg = '') {
-  const res = await sendBgMessage({ type: 'SAVE_STATE', state: nextState });
-  currentState = res.state;
-  const refreshed = await sendBgMessage({ type: 'GET_STATUS' });
-  currentEval = refreshed.evaluation;
-  els.conflictBanner.classList.toggle('hidden', !res.proxyControl?.controlledByOther);
-  render();
-  if (toastMsg) showToast(toastMsg);
+async function saveAndRefresh(change, toastMsg = '') {
+  try {
+    await sendBgMessage({ type: 'CHANGE_CONFIG', change });
+    await loadInitialStatus();
+    if (toastMsg) showToast(toastMsg);
+  } catch (error) {
+    render();
+    showToast(error.message);
+  }
 }
 
 async function handleSiteAction(operation, action = null) {
   const { targetHost, matchType } = getTargetHostAndType();
   if (!targetHost) return;
+  if (operation !== 'remove' && currentState.mode === MODES.SYSTEM &&
+      !confirm('将退出系统代理并启用智能分流。所有已有规则将恢复生效，其他网站默认直连。确定切换吗？')) return;
 
   const res = await sendBgMessage({
     type: 'QUICK_SITE_ACTION',
     operation,
+    expectedMode: currentState.mode,
     targetHost,
     matchType,
     action,
     proxyId: null,
     tabId: currentTab?.id,
     tabUrl: currentTab?.url,
+  }).catch(error => {
+    showToast(error.message);
+    return null;
   });
+  if (!res) return;
 
+  effective = res.proxyControl.effective;
   currentState = res.state;
   currentEval = res.evaluation;
   render();
 
+  if (!res.changed) {
+    els.reloadPrompt.classList.add('hidden');
+    showToast(effective ? '当前配置无需修改' : '配置未生效，请查看诊断');
+    return;
+  }
   if (!currentState.settings?.autoReloadOnToggle) {
     const suffix = res.switchedMode ? '（已自动切换至智能分流）' : '';
     els.reloadPromptText.textContent = operation === 'remove'
@@ -289,14 +315,14 @@ els.modeGrid.addEventListener('click', async (e) => {
   const btn = e.target.closest('.mode-btn');
   if (!btn || !currentState) return;
   const nextMode = btn.dataset.mode;
-  if (nextMode === currentState.mode) return;
-  await saveAndRefresh({ ...currentState, mode: nextMode }, `已切换至${btn.querySelector('.mode-title').textContent}`);
+  if (nextMode === currentState.mode && effective) return;
+  await saveAndRefresh({ type: 'SET_MODE', mode: nextMode }, `已切换至${btn.querySelector('.mode-title').textContent}`);
 });
 
 els.activeProxySelect.addEventListener('change', async () => {
   if (!currentState || !els.activeProxySelect.value) return;
   await saveAndRefresh(
-    { ...currentState, activeProxyId: els.activeProxySelect.value },
+    { type: 'SET_ACTIVE_PROXY', id: els.activeProxySelect.value },
     '已切换默认代理节点'
   );
 });
@@ -329,9 +355,8 @@ els.btnPromptReload.addEventListener('click', async () => {
 els.chkAutoReload.addEventListener('change', async () => {
   if (!currentState) return;
   await saveAndRefresh({
-    ...currentState,
+    type: 'SET_PREFERENCES',
     settings: {
-      ...currentState.settings,
       autoReloadOnToggle: els.chkAutoReload.checked,
     },
   });
@@ -341,6 +366,12 @@ els.btnOpenOptions.addEventListener('click', () => openOptions('rules'));
 els.btnFooterOptions.addEventListener('click', () => openOptions('rules'));
 els.btnManageProxies.addEventListener('click', () => openOptions('proxies'));
 els.btnViewErrors.addEventListener('click', () => openOptions('diagnostics'));
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes[STORAGE_KEY]) loadInitialStatus().catch(err => showToast(err.message));
+});
+
+chrome.proxy.settings.onChange.addListener(() => loadInitialStatus().catch(err => showToast(err.message)));
 
 loadInitialStatus().catch((err) => {
   els.siteReason.textContent = `初始化失败：${err.message}`;

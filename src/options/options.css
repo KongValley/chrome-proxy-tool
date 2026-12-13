@@ -572,7 +572,18 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-md);
-  overflow: hidden;
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+}
+
+dialog.modal {
+  margin: auto;
+  padding: 0;
+  color: var(--text);
+}
+
+dialog.modal::backdrop {
+  background: rgba(15, 23, 42, 0.55);
 }
 
 .modal-header {

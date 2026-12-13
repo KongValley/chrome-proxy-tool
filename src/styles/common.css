@@ -356,7 +356,7 @@ button {
   background: var(--text);
   color: var(--surface);
   padding: 7px 14px;
-  border-radius: 999px;
+  border-radius: 12px;
   font-size: 12px;
   font-weight: 500;
   box-shadow: var(--shadow-md);
@@ -365,7 +365,8 @@ button {
   transition: opacity 0.2s ease, transform 0.2s ease;
   z-index: 999;
   max-width: 90vw;
-  white-space: nowrap;
+  width: max-content;
+  overflow-wrap: anywhere;
 }
 
 .toast.show {

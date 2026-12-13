@@ -27,16 +27,28 @@ import {
   upsertSiteRule,
 } from '../src/core/matcher.js';
 import { buildChromeProxyConfig, generatePacScript } from '../src/core/pac.js';
+import { changeConfig, deletionImpact, editChange, parseConfig, planImport } from '../src/core/config.js';
 
 function runPac(state, url) {
   const script = generatePacScript(state);
   const sandbox = {};
   vm.runInNewContext(script, sandbox);
   const parsed = new URL(url);
+  parsed.hash = '';
+  parsed.username = '';
+  parsed.password = '';
+  if (parsed.protocol === 'https:') {
+    parsed.pathname = '/';
+    parsed.search = '';
+  }
   return sandbox.FindProxyForURL(parsed.href, parsed.hostname);
 }
 
 test('domain extraction handles standard domains, multi-part TLDs, IPs, and localhost', () => {
+  assert.equal(getBaseDomain('shop.example.com.ar'), 'example.com.ar');
+  assert.equal(getBaseDomain('app.team.blogspot.com'), 'team.blogspot.com');
+  assert.equal(getBaseDomain('x.y.b.ck'), 'y.b.ck');
+  assert.equal(getBaseDomain('x.www.ck'), 'www.ck');
   assert.equal(getBaseDomain('gist.github.com'), 'github.com');
   assert.equal(getBaseDomain('a.b.c.example.org'), 'example.org');
   assert.equal(getBaseDomain('news.bbc.co.uk'), 'bbc.co.uk');
@@ -53,6 +65,54 @@ test('domain extraction handles standard domains, multi-part TLDs, IPs, and loca
 
   const chromeUrl = parseUrlInfo('chrome://extensions/');
   assert.equal(chromeUrl.manageable, false);
+});
+
+test('ASCII PAC preserves Unicode patterns, IDNs and AutoProxy direct exceptions', () => {
+  const rules = parseBatchLines('||example.com^\n@@||docs.example.com^\n例子.测试\n/内容/');
+  const state = normalizeState({ ...createDefaultState(), rules });
+  assert.doesNotMatch(generatePacScript(state), /[^\x00-\x7f]/);
+  assert.equal(runPac(state, 'https://例子.测试/'), 'PROXY 127.0.0.1:7890');
+  assert.equal(runPac(state, 'https://docs.example.com/'), 'DIRECT');
+  assert.equal(runPac(state, 'https://app.example.com/'), 'PROXY 127.0.0.1:7890');
+});
+
+test('indexed domain and expression matching retains original rule priority', () => {
+  const broad = { type: 'domain', pattern: 'example.org', action: 'proxy' };
+  const exact = { type: 'exact', pattern: 'a.example.org', action: 'direct' };
+  const wildcard = { type: 'wildcard', pattern: '*.example.org', action: 'direct' };
+  for (const rules of [[broad, exact, wildcard], [wildcard, broad, exact], [exact, broad, wildcard]]) {
+    const state = { ...createDefaultState(), rules };
+    const url = 'https://a.example.org/path';
+    const evaluation = evaluateUrl(state, url);
+    assert.equal(evaluation.matchedRule, rules[0]);
+    assert.equal(runPac(state, url), evaluation.pacReturn);
+  }
+});
+
+test('quick changes leave inherited exemptions and explicit narrower entries intact', () => {
+  for (const mode of ['auto', 'global']) {
+    const state = { ...createDefaultState(), mode, bypassList: ['192.168.0.0/16', '<local>', '*.corp.test'] };
+    for (const targetHost of ['192.168.1.4', 'intranet', 'docs.corp.test']) {
+      const result = upsertSiteRule(state, { targetHost, matchType: 'exact', action: 'proxy' });
+      assert.ok(result.conflict);
+      assert.equal(result.state, state);
+    }
+    assert.equal(evaluateUrl(state, 'http://192.168.5.2/').route, 'direct');
+  }
+});
+
+test('import rejects unsupported structure, invalid entries and broken references', () => {
+  const base = createDefaultState();
+  assert.deepEqual(parseConfig(base), base);
+  for (const bad of [
+    null, {}, { ...base, version: 9 }, { ...base, mode: 'unknown' },
+    { ...base, proxies: [...base.proxies, ...base.proxies] },
+    { ...base, proxies: [{ ...base.proxies[0], host: 'bad;host' }] },
+    { ...base, bypassList: ['192.168.1.0/'] },
+    { ...base, rules: [{ id: 'r', type: 'regex', action: 'proxy', pattern: '[', enabled: true }] },
+    { ...base, rules: [{ id: 'r', type: 'exact', action: 'proxy', pattern: 'a.test', enabled: true, proxyId: 'missing' }] },
+  ]) assert.throws(() => parseConfig(bad));
+  assert.throws(() => changeConfig(base, { type: 'SET_BYPASS', original: [], entries: [] }));
 });
 
 test('pattern normalization and rule/proxy validation', () => {
@@ -87,10 +147,10 @@ test('batch parser supports domains, wildcards, AutoProxy syntax, regex, URLs, a
   assert.deepEqual(
     parsed.map((r) => [r.type, r.pattern, r.action, r.proxyId]),
     [
+      [RULE_TYPES.DOMAIN, 'cn.bing.com', RULE_ACTIONS.DIRECT, null],
       [RULE_TYPES.DOMAIN, 'github.com', RULE_ACTIONS.PROXY, 'p1'],
       [RULE_TYPES.DOMAIN, 'openai.com', RULE_ACTIONS.PROXY, 'p1'],
       [RULE_TYPES.DOMAIN, 'wikipedia.org', RULE_ACTIONS.PROXY, 'p1'],
-      [RULE_TYPES.DOMAIN, 'cn.bing.com', RULE_ACTIONS.DIRECT, null],
       [RULE_TYPES.DOMAIN, 'developer.mozilla.org', RULE_ACTIONS.PROXY, 'p1'],
       [RULE_TYPES.REGEX, 'https:\\/\\/api\\.special\\.test\\/.*', RULE_ACTIONS.PROXY, 'p1'],
     ]
@@ -110,6 +170,92 @@ test('CIDR and bypass list matching work accurately', () => {
   assert.equal(matchesBypassList('git.corp.local', bypass), '*.corp.local');
   assert.equal(matchesBypassList('192.168.50.2', bypass), '192.168.0.0/16');
   assert.equal(matchesBypassList('github.com', bypass), null);
+});
+
+test('scoped bypass rules agree in PAC, local prediction and fixed-server output', () => {
+  const entries = ['office.test:443', 'https://portal.test', 'fd00::/8', '[::1]:8080',
+    'https://*.foo.test:443', '[2001:db8::a]:8080', '2001:db8:8000::/33'];
+  const state = parseConfig({ ...createDefaultState(), autoDefaultAction: 'proxy', bypassList: entries });
+  const native = buildChromeProxyConfig({ ...state, mode: 'global' }).rules.bypassList;
+  assert.deepEqual(native, [...entries.slice(0, 4), 'https://foo.test:443', ...entries.slice(4)]);
+  for (const [url, direct] of [
+    ['https://office.test/', true], ['http://office.test/', false],
+    ['http://office.test:443', true], ['http://portal.test/', false],
+    ['https://portal.test:123/', true], ['http://[fd12:aaaa::1]/', true],
+    ['https://[fc00::a]/', false], ['https://foo.test/', true],
+    ['https://abc.foo.test:443/', true], ['https://abc.foo.test:8443/', false],
+    ['http://[2001:db8::a]:8080/', true], ['http://[2001:db8::a]/', false],
+    ['https://[2001:db8:ffff::1]/', true], ['https://[2001:db8:7fff::1]/', false],
+  ]) {
+    assert.equal(evaluateUrl(state, url).route === 'direct', direct, url);
+    assert.equal(runPac(state, url) === 'DIRECT', direct, url);
+  }
+  for (const invalid of ['office.test:0', 'a.test:65536', 'fd00::/129', 'https://foo.test/path']) {
+    assert.throws(() => parseConfig({ ...state, bypassList: [invalid] }));
+  }
+});
+
+test('implicit Chrome exemptions take precedence over rules and global defaults', () => {
+  for (const mode of ['auto', 'global']) {
+    const state = { ...createDefaultState(), mode, autoDefaultAction: 'proxy', bypassList: [] };
+    for (const host of ['localhost', 'app.localhost.', '127.0.0.2', '169.254.12.1', '[::1]', '[febf::1]']) {
+      const url = `http://${host}/`;
+      assert.equal(evaluateUrl(state, url).reason, 'implicit_bypass');
+      assert.equal(runPac(state, url), 'DIRECT');
+    }
+    for (const host of ['localhost.test', '127.0.0.1.test', '169.255.0.1', '[fec0::1]']) {
+      assert.equal(evaluateUrl(state, `http://${host}/`).route, 'proxy');
+    }
+  }
+});
+
+test('editing applies only changed fields and rejects stale related fields', () => {
+  const state = normalizeState({ ...createDefaultState(), rules: parseBatchLines('example.org') });
+  const rule = state.rules[0];
+  const direct = changeConfig(state, editChange('EDIT_RULE', rule, { action: 'direct' }));
+  const note = changeConfig(direct, editChange('EDIT_RULE', rule, { ...rule, note: 'new' }));
+  assert.equal(note.rules[0].action, 'direct');
+  assert.throws(() => changeConfig(note, editChange('EDIT_RULE', rule, { proxyId: state.activeProxyId })), /其他页面/);
+  const proxy = state.proxies[0];
+  const moved = changeConfig(state, editChange('EDIT_PROXY', proxy, { host: 'new.test' }));
+  const renamed = changeConfig(moved, editChange('EDIT_PROXY', proxy, { ...proxy, name: 'new' }));
+  assert.equal(renamed.proxies[0].host, 'new.test');
+  assert.throws(() => changeConfig(moved, editChange('EDIT_PROXY', proxy, { password: 'changed' })), /其他页面/);
+});
+
+test('deletion checks latest references and requires explicit reassignment', () => {
+  const state = createDefaultState();
+  const id = state.activeProxyId;
+  state.rules = normalizeState({ rules: parseBatchLines('a.test', 'proxy', id) }).rules;
+  assert.throws(() => changeConfig(state, { type: 'DELETE_PROXY', id }), /启用中/);
+  state.proxies.push({ ...state.proxies[0], id: 'other', port: 1234 });
+  const command = { type: 'DELETE_PROXY', id, impact: deletionImpact(state, id) };
+  assert.throws(() => changeConfig(state, command), /替代/);
+  command.replacementId = 'other';
+  const next = changeConfig(state, command);
+  assert.equal(next.activeProxyId, 'other');
+  assert.equal(next.rules[0].proxyId, 'other');
+  const stale = { ...state.proxies[1], port: 9999 };
+  assert.throws(() => changeConfig(state, { ...command, replacement: stale }), /替代节点已修改/);
+  state.rules.push({ ...state.rules[0], id: 'new', proxyId: null });
+  assert.throws(() => changeConfig(state, command), /重新确认/);
+});
+
+test('import keeps exceptions first, checks preview and separates duplicates and conflicts', () => {
+  const state = normalizeState({ rules: parseBatchLines('a.test\nb.test\nc.test') });
+  state.rules[1].proxyId = state.activeProxyId;
+  const rules = parseBatchLines('a.test\n@@||a.test\nb.test\nc.test\nd.test').map((r, i) => ({ ...r, id: `i${i}` }));
+  const plan = planImport(state.rules, rules);
+  assert.deepEqual([plan.insert.length, plan.duplicates, plan.proxyConflicts, plan.actionConflicts], [1, 1, 1, 1]);
+  const command = { type: 'ADD_RULES', rules, deduplicate: true, snapshot: plan.snapshot };
+  assert.throws(() => changeConfig(state, command), /冲突/);
+  const skip = changeConfig(state, { ...command, resolution: 'skip' });
+  assert.equal(evaluateUrl(skip, 'https://a.test/').route, 'proxy');
+  const replace = changeConfig(state, { ...command, resolution: 'replace' });
+  assert.equal(replace.rules.length, 4);
+  assert.equal(evaluateUrl(replace, 'https://a.test/').route, 'direct');
+  assert.equal(replace.rules.find(r => r.pattern === 'b.test').proxyId, null);
+  assert.throws(() => changeConfig(skip, { ...command, resolution: 'replace' }), /预览/);
 });
 
 test('evaluateUrl and generated PAC script produce identical results across all rule types and priorities', () => {
@@ -146,7 +292,8 @@ test('evaluateUrl and generated PAC script produce identical results across all 
     ['https://api.github.com/v3', 'PROXY 127.0.0.1:7890'],
     ['https://notgithub.com/', 'DIRECT'],
     ['https://disabled.com/page', 'DIRECT'],
-    ['https://app.example.com/secret/token', 'SOCKS5 127.0.0.1:1080'],
+    ['https://app.example.com/secret/token', 'DIRECT'],
+    ['http://app.example.com/secret/token', 'SOCKS5 127.0.0.1:1080'],
     ['https://app.example.com/public/info', 'DIRECT'],
     ['https://media42.cdn.org/video.mp4', 'HTTPS proxy.example.net:443'],
     ['http://192.168.1.50:8080/admin', 'DIRECT'],

@@ -54,7 +54,7 @@
     <main class="main">
       <div id="globalConflictAlert" class="alert alert-warning hidden" style="margin-bottom: 16px;">
         <span>⚠️</span>
-        <div>Chrome 的代理设置当前被其他扩展或企业策略控制（<span id="conflictLevelText" class="mono"></span>），请先停用冲突的代理扩展。</div>
+        <div id="conflictLevelText"></div>
       </div>
 
       <!-- TAB 1: RULES -->
@@ -82,6 +82,7 @@
 
         <div class="panel-card">
           <div class="card-title" id="ruleFormTitle">添加新规则</div>
+          <p class="card-sub">Chrome 会隐藏 HTTPS 网址的路径和查询参数，请按主机名或域名分流。</p>
           <form id="ruleForm" class="rule-form">
             <div class="form-grid-rules">
               <div>
@@ -144,6 +145,11 @@
           </div>
 
           <div id="rulesList" class="rules-list"></div>
+          <div id="rulePages" class="toolbar-right hidden">
+            <button class="btn btn-sm" id="prevPage">上一页</button>
+            <span id="pageInfo"></span>
+            <button class="btn btn-sm" id="nextPage">下一页</button>
+          </div>
         </div>
       </section>
 
@@ -152,7 +158,7 @@
         <div class="page-header">
           <div>
             <h1>代理服务器</h1>
-            <p class="page-desc">配置 HTTP、HTTPS、SOCKS5 或 SOCKS4 代理节点，支持多节点切换与用户名/密码认证。</p>
+            <p class="page-desc">HTTP 和 HTTPS 节点支持用户名及密码认证。Chrome 的 SOCKS4 和 SOCKS5 节点仅支持免认证连接。</p>
           </div>
         </div>
 
@@ -197,7 +203,7 @@
                 </div>
               </div>
 
-              <div class="grid-2">
+              <div class="grid-2" id="proxyAuthFields">
                 <div>
                   <label class="field-label" for="proxyUsername">认证用户名（可选）</label>
                   <input id="proxyUsername" class="input" type="text" autocomplete="off" placeholder="留空表示无需认证" />
@@ -222,7 +228,7 @@
           <div class="strategy-bar" style="margin-bottom: 10px;">
             <div>
               <div class="card-title">直连白名单（Bypass List）</div>
-              <div class="card-sub">在“智能分流”和“全局代理”模式下，以下地址始终直连。每行一条，支持主机名、<span class="mono">*.local</span>、<span class="mono">&lt;local&gt;</span> 及 IPv4 CIDR（如 <span class="mono">192.168.0.0/16</span>）。</div>
+              <div class="card-sub">每行一条，支持主机名、*.local、&lt;local&gt;、协议与端口（如 https://portal.test:443）以及 IPv4 / IPv6 网段（如 fd00::/8）。Chrome 始终直连本机回环和链路本地地址。</div>
             </div>
             <div class="form-actions">
               <button id="btnResetBypass" class="btn btn-sm">恢复默认</button>
@@ -230,6 +236,7 @@
             </div>
           </div>
           <textarea id="bypassTextarea" class="textarea mono" rows="6"></textarea>
+          <div id="bypassWarning" class="form-error hidden"></div>
         </div>
       </section>
 
@@ -337,6 +344,23 @@
     </main>
   </div>
 
+  <dialog id="deleteProxyDialog" class="modal">
+    <form method="dialog">
+      <div class="modal-header"><div class="card-title">删除代理节点</div></div>
+      <div class="modal-body">
+        <p id="deleteProxyInfo"></p>
+        <div id="replacementWrap">
+          <label class="field-label" for="replacementId">替代节点</label>
+          <select id="replacementId" class="select" required></select>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" value="cancel" formnovalidate autofocus>取消</button>
+        <button class="btn btn-danger" value="delete">确认删除</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- Batch Import Modal -->
   <div id="batchModal" class="modal-backdrop hidden">
     <div class="modal">
@@ -363,6 +387,14 @@
         </div>
         <textarea id="batchTextarea" class="textarea mono" rows="9" placeholder="github.com&#10;*.openai.com&#10;||wikipedia.org&#10;@@||cn.bing.com"></textarea>
         <div id="batchPreviewInfo" class="card-sub" style="margin-top: 8px;">等待输入规则…</div>
+        <div id="batchConflictWrap" class="hidden">
+          <label class="field-label" for="batchResolution">冲突处理</label>
+          <select id="batchResolution" class="select">
+            <option value="">请选择处理方式</option>
+            <option value="replace">覆盖并启用冲突规则，保留备注</option>
+            <option value="skip">跳过冲突，保留已有规则</option>
+          </select>
+        </div>
       </div>
       <div class="modal-footer">
         <button id="btnCancelBatch" class="btn">取消</button>
