@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ProxyPilot 代理管家 · 规则与代理管理</title>
+  <link rel="stylesheet" href="../styles/common.css" />
+  <link rel="stylesheet" href="options.css" />
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <img src="../../icons/proxypilot-48.png" alt="ProxyPilot" class="sidebar-logo" />
+        <div>
+          <div class="sidebar-title">ProxyPilot</div>
+          <div class="sidebar-sub">Chrome 网页代理管家</div>
+        </div>
+      </div>
+
+      <div class="sidebar-mode-box">
+        <label class="field-label" for="sidebarModeSelect">当前工作模式</label>
+        <select id="sidebarModeSelect" class="select">
+          <option value="auto">智能分流（按规则）</option>
+          <option value="global">全局代理</option>
+          <option value="direct">直接连接</option>
+          <option value="system">系统代理</option>
+        </select>
+      </div>
+
+      <nav class="nav-list" id="navList">
+        <button class="nav-item active" data-tab="rules">
+          <span>📋</span> 分流规则
+          <span id="navRuleCount" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="proxies">
+          <span>🌐</span> 代理服务器
+          <span id="navProxyCount" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="diagnostics">
+          <span>🛠️</span> PAC 与诊断
+          <span id="navErrorCount" class="nav-badge nav-badge-danger hidden">0</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <span>⚙️</span> 备份与偏好
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div>v1.0.0 · Manifest V3</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div id="globalConflictAlert" class="alert alert-warning hidden" style="margin-bottom: 16px;">
+        <span>⚠️</span>
+        <div>Chrome 的代理设置当前被其他扩展或企业策略控制（<span id="conflictLevelText" class="mono"></span>），请先停用冲突的代理扩展。</div>
+      </div>
+
+      <!-- TAB 1: RULES -->
+      <section id="tab-rules" class="tab-panel active">
+        <div class="page-header">
+          <div>
+            <h1>分流规则</h1>
+            <p class="page-desc">规则按从上到下的顺序匹配，命中第一条启用规则即生效。未命中任何规则时执行下方默认策略。</p>
+          </div>
+          <button id="btnOpenBatchModal" class="btn">📥 批量导入域名</button>
+        </div>
+
+        <div class="panel-card">
+          <div class="strategy-bar">
+            <div>
+              <div class="card-title">智能分流默认策略</div>
+              <div class="card-sub">当网页未命中任何自定义规则时的默认行为</div>
+            </div>
+            <div class="segmented" id="defaultPolicyGroup">
+              <button type="button" class="seg-btn" data-action="direct">默认直连（白名单走代理）</button>
+              <button type="button" class="seg-btn" data-action="proxy">默认走代理（黑名单直连）</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="card-title" id="ruleFormTitle">添加新规则</div>
+          <form id="ruleForm" class="rule-form">
+            <div class="form-grid-rules">
+              <div>
+                <label class="field-label" for="rulePattern">匹配内容（支持直接粘贴网址）</label>
+                <input id="rulePattern" class="input mono" type="text" placeholder="例如 github.com 或 *.openai.com" required />
+              </div>
+              <div>
+                <label class="field-label" for="ruleType">匹配方式</label>
+                <select id="ruleType" class="select">
+                  <option value="domain">域名及子域名</option>
+                  <option value="exact">精确主机名</option>
+                  <option value="wildcard">通配符 (* / ?)</option>
+                  <option value="regex">正则表达式</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="ruleAction">路由动作</label>
+                <select id="ruleAction" class="select">
+                  <option value="proxy">走代理</option>
+                  <option value="direct">直连</option>
+                </select>
+              </div>
+              <div id="ruleProxyWrap">
+                <label class="field-label" for="ruleProxyId">指定代理节点</label>
+                <select id="ruleProxyId" class="select"></select>
+              </div>
+            </div>
+
+            <div class="rule-form-bottom">
+              <input id="ruleNote" class="input" type="text" placeholder="备注（可选，例如：开发文档 / 公司内网）" />
+              <div class="form-actions">
+                <button type="button" id="btnCancelEditRule" class="btn hidden">取消编辑</button>
+                <button type="submit" id="btnSubmitRule" class="btn btn-primary">添加规则</button>
+              </div>
+            </div>
+            <div id="ruleFormError" class="form-error hidden"></div>
+          </form>
+        </div>
+
+        <div class="panel-card">
+          <div class="card-title">实时网址测试器</div>
+          <div class="tester-row">
+            <input id="testerUrlInput" class="input mono" type="text" placeholder="输入任意网址测试当前匹配结果，例如 https://api.github.com/repos" />
+            <button id="btnRunTester" class="btn">测试</button>
+          </div>
+          <div id="testerResult" class="tester-result hidden"></div>
+        </div>
+
+        <div class="panel-card">
+          <div class="list-toolbar">
+            <input id="ruleSearchInput" class="input" type="search" placeholder="搜索域名、规则或备注…" style="max-width: 280px;" />
+            <div class="toolbar-right">
+              <select id="ruleFilterAction" class="select" style="width: auto;">
+                <option value="all">全部动作</option>
+                <option value="proxy">仅看走代理</option>
+                <option value="direct">仅看直连</option>
+              </select>
+              <button id="btnClearAllRules" class="btn btn-danger btn-sm">清空规则</button>
+            </div>
+          </div>
+
+          <div id="rulesList" class="rules-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 2: PROXIES -->
+      <section id="tab-proxies" class="tab-panel">
+        <div class="page-header">
+          <div>
+            <h1>代理服务器</h1>
+            <p class="page-desc">配置 HTTP、HTTPS、SOCKS5 或 SOCKS4 代理节点，支持多节点切换与用户名/密码认证。</p>
+          </div>
+        </div>
+
+        <div class="two-col-proxies">
+          <div class="panel-card">
+            <div class="card-title">已配置的节点</div>
+            <div id="proxiesList" class="proxies-list"></div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-title" id="proxyFormTitle">新增代理节点</div>
+            <form id="proxyForm" class="stack-form">
+              <div>
+                <label class="field-label" for="proxyName">节点名称</label>
+                <input id="proxyName" class="input" type="text" placeholder="例如：本地 Clash / 公司代理" required />
+              </div>
+
+              <div class="grid-3">
+                <div>
+                  <label class="field-label" for="proxyScheme">协议</label>
+                  <select id="proxyScheme" class="select">
+                    <option value="http">HTTP</option>
+                    <option value="https">HTTPS</option>
+                    <option value="socks5">SOCKS5</option>
+                    <option value="socks4">SOCKS4</option>
+                  </select>
+                </div>
+                <div style="grid-column: span 2;">
+                  <label class="field-label" for="proxyHost">服务器地址 (IP / 域名)</label>
+                  <input id="proxyHost" class="input mono" type="text" placeholder="127.0.0.1" required />
+                </div>
+              </div>
+
+              <div class="grid-2">
+                <div>
+                  <label class="field-label" for="proxyPort">端口</label>
+                  <input id="proxyPort" class="input mono" type="number" min="1" max="65535" placeholder="7890" required />
+                </div>
+                <div>
+                  <label class="field-label">标签颜色</label>
+                  <div id="colorPicker" class="color-picker"></div>
+                </div>
+              </div>
+
+              <div class="grid-2">
+                <div>
+                  <label class="field-label" for="proxyUsername">认证用户名（可选）</label>
+                  <input id="proxyUsername" class="input" type="text" autocomplete="off" placeholder="留空表示无需认证" />
+                </div>
+                <div>
+                  <label class="field-label" for="proxyPassword">认证密码（可选）</label>
+                  <input id="proxyPassword" class="input" type="password" autocomplete="new-password" placeholder="留空表示无需认证" />
+                </div>
+              </div>
+
+              <div id="proxyFormError" class="form-error hidden"></div>
+
+              <div class="form-actions">
+                <button type="button" id="btnCancelEditProxy" class="btn hidden">取消编辑</button>
+                <button type="submit" id="btnSubmitProxy" class="btn btn-primary">保存节点</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="strategy-bar" style="margin-bottom: 10px;">
+            <div>
+              <div class="card-title">直连白名单（Bypass List）</div>
+              <div class="card-sub">在“智能分流”和“全局代理”模式下，以下地址始终直连。每行一条，支持主机名、<span class="mono">*.local</span>、<span class="mono">&lt;local&gt;</span> 及 IPv4 CIDR（如 <span class="mono">192.168.0.0/16</span>）。</div>
+            </div>
+            <div class="form-actions">
+              <button id="btnResetBypass" class="btn btn-sm">恢复默认</button>
+              <button id="btnSaveBypass" class="btn btn-primary btn-sm">保存白名单</button>
+            </div>
+          </div>
+          <textarea id="bypassTextarea" class="textarea mono" rows="6"></textarea>
+        </div>
+      </section>
+
+      <!-- TAB 3: DIAGNOSTICS -->
+      <section id="tab-diagnostics" class="tab-panel">
+        <div class="page-header">
+          <div>
+            <h1>PAC 脚本与诊断</h1>
+            <p class="page-desc">实时查看当前生成的 PAC 分流脚本、Chrome 代理控制权状态以及代理连接错误日志。</p>
+          </div>
+          <button id="btnRefreshDiagnostics" class="btn">🔄 刷新状态</button>
+        </div>
+
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-label">Chrome 代理控制权</div>
+            <div id="diagControlStatus" class="stat-value">—</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">当前生效模式</div>
+            <div id="diagEffectiveMode" class="stat-value">—</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">启用分流规则数</div>
+            <div id="diagRuleCount" class="stat-value">0</div>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="strategy-bar" style="margin-bottom: 10px;">
+            <div>
+              <div class="card-title">当前生成的 PAC 脚本预览</div>
+              <div class="card-sub">智能分流模式自动编译并应用以下脚本至 Chrome 代理引擎</div>
+            </div>
+            <button id="btnCopyPac" class="btn btn-sm">📋 复制脚本</button>
+          </div>
+          <pre id="pacCodeBlock" class="code-block mono"></pre>
+        </div>
+
+        <div class="panel-card">
+          <div class="strategy-bar" style="margin-bottom: 10px;">
+            <div>
+              <div class="card-title">代理错误日志</div>
+              <div class="card-sub">来自 <span class="mono">chrome.proxy.onProxyError</span> 的最近 30 条记录</div>
+            </div>
+            <button id="btnClearErrors" class="btn btn-sm btn-danger">清空日志</button>
+          </div>
+          <div id="errorLogList" class="error-log-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SETTINGS & BACKUP -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="page-header">
+          <div>
+            <h1>备份与偏好设置</h1>
+            <p class="page-desc">管理扩展交互行为，或导入/导出完整 JSON 配置文件以便跨设备同步。</p>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="card-title" style="margin-bottom: 12px;">交互偏好</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">切换当前网站代理状态后自动刷新页面</div>
+              <div class="setting-desc">在弹窗或右键菜单切换当前网站的代理/直连规则后，自动重新加载该标签页。</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="optAutoReload" />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">启用网页右键快捷菜单</div>
+              <div class="setting-desc">在任意网页右键菜单中显示“将当前网站设为走代理 / 直连”快捷项。</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="optContextMenu" />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="card-title" style="margin-bottom: 10px;">配置导入与导出</div>
+          <p class="card-sub" style="margin-bottom: 12px;">导出文件包含所有代理服务器、分流规则、白名单与偏好设置（注意：如配置了代理认证密码也会一并导出，请妥善保管）。</p>
+          <div class="form-actions" style="justify-content: flex-start;">
+            <button id="btnExportConfig" class="btn btn-primary">📤 导出配置 (.json)</button>
+            <button id="btnImportConfig" class="btn">📥 导入配置 (.json)</button>
+            <input id="importFileInput" type="file" accept="application/json,.json" class="hidden" />
+          </div>
+        </div>
+
+        <div class="panel-card danger-zone">
+          <div class="strategy-bar">
+            <div>
+              <div class="card-title" style="color: var(--danger);">重置为初始默认设置</div>
+              <div class="card-sub">将清除所有自定义规则、代理节点和白名单，恢复为刚安装时的状态。</div>
+            </div>
+            <button id="btnResetAll" class="btn btn-danger">重置全部设置</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Batch Import Modal -->
+  <div id="batchModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="card-title">批量导入分流规则</div>
+        <button id="btnCloseBatchModal" class="icon-btn">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="card-sub" style="margin: 0 0 10px;">
+          每行输入一条规则，支持纯域名（<span class="mono">github.com</span>）、通配符（<span class="mono">*.google.com</span>）、完整网址、正则（<span class="mono">/regex/</span>）以及 AutoProxy 语法（<span class="mono">||example.com</span>、<span class="mono">@@||direct.com</span>）。以 <span class="mono">#</span> 或 <span class="mono">!</span> 开头的注释行将被忽略。
+        </p>
+        <div class="grid-2" style="margin-bottom: 10px;">
+          <div>
+            <label class="field-label" for="batchAction">默认路由动作</label>
+            <select id="batchAction" class="select">
+              <option value="proxy">走代理</option>
+              <option value="direct">直连</option>
+            </select>
+          </div>
+          <div id="batchProxyWrap">
+            <label class="field-label" for="batchProxyId">指定代理节点</label>
+            <select id="batchProxyId" class="select"></select>
+          </div>
+        </div>
+        <textarea id="batchTextarea" class="textarea mono" rows="9" placeholder="github.com&#10;*.openai.com&#10;||wikipedia.org&#10;@@||cn.bing.com"></textarea>
+        <div id="batchPreviewInfo" class="card-sub" style="margin-top: 8px;">等待输入规则…</div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnCancelBatch" class="btn">取消</button>
+        <button id="btnConfirmBatch" class="btn btn-primary">确认导入</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script type="module" src="options.js"></script>
+</body>
+</html>

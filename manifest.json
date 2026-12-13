@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "ProxyPilot 代理管家",
+  "short_name": "ProxyPilot",
+  "version": "1.0.0",
+  "description": "轻松管理 Chrome 网页是否走代理：支持一键切换当前网站代理/直连、智能分流规则、多代理服务器配置与 PAC 脚本。",
+  "permissions": [
+    "proxy",
+    "storage",
+    "tabs",
+    "contextMenus",
+    "webRequest",
+    "webRequestAuthProvider"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "src/background/service-worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "ProxyPilot 代理管家",
+    "default_popup": "src/popup/popup.html",
+    "default_icon": {
+      "16": "icons/proxypilot-16.png",
+      "32": "icons/proxypilot-32.png",
+      "48": "icons/proxypilot-48.png",
+      "128": "icons/proxypilot-128.png"
+    }
+  },
+  "options_ui": {
+    "page": "src/options/options.html",
+    "open_in_tab": true
+  },
+  "icons": {
+    "16": "icons/proxypilot-16.png",
+    "32": "icons/proxypilot-32.png",
+    "48": "icons/proxypilot-48.png",
+    "128": "icons/proxypilot-128.png"
+  }
+}

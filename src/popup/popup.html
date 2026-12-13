@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ProxyPilot 代理管家</title>
+  <link rel="stylesheet" href="../styles/common.css" />
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="popup-app">
+    <header class="popup-header">
+      <div class="brand">
+        <img src="../../icons/proxypilot-32.png" alt="ProxyPilot" class="brand-icon" />
+        <div>
+          <div class="brand-title">ProxyPilot 代理管家</div>
+          <div id="headerSubtitle" class="brand-subtitle">正在读取代理状态…</div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="btnReloadTab" class="icon-btn" title="刷新当前标签页">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+          </svg>
+        </button>
+        <button id="btnOpenOptions" class="icon-btn" title="打开规则与代理管理">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="conflictBanner" class="alert alert-warning hidden">
+      <span>⚠️</span>
+      <div>Chrome 代理权限当前被其他扩展或系统策略接管，本插件的设置可能不会生效。</div>
+    </div>
+
+    <div id="errorBanner" class="alert alert-danger hidden">
+      <span>❗</span>
+      <div class="error-banner-body">
+        <div id="errorBannerText">检测到代理连接错误</div>
+        <button id="btnViewErrors" class="link-btn">查看诊断</button>
+      </div>
+    </div>
+
+    <section class="section">
+      <div class="section-label">工作模式</div>
+      <div class="mode-grid" id="modeGrid">
+        <button class="mode-btn" data-mode="direct">
+          <span class="mode-title">直接连接</span>
+          <span class="mode-desc">全部直连</span>
+        </button>
+        <button class="mode-btn" data-mode="auto">
+          <span class="mode-title">智能分流</span>
+          <span class="mode-desc">按规则路由</span>
+        </button>
+        <button class="mode-btn" data-mode="global">
+          <span class="mode-title">全局代理</span>
+          <span class="mode-desc">全部走代理</span>
+        </button>
+        <button class="mode-btn" data-mode="system">
+          <span class="mode-title">系统代理</span>
+          <span class="mode-desc">跟随系统</span>
+        </button>
+      </div>
+    </section>
+
+    <section id="proxySelectSection" class="section">
+      <div class="section-row">
+        <div class="section-label">当前默认代理</div>
+        <button id="btnManageProxies" class="link-btn">编辑节点</button>
+      </div>
+      <div class="proxy-select-row">
+        <span id="activeProxyDot" class="dot"></span>
+        <select id="activeProxySelect" class="select"></select>
+      </div>
+    </section>
+
+    <section class="card site-card">
+      <div class="site-card-top">
+        <div class="site-identity">
+          <div class="section-label">当前网页</div>
+          <div id="siteHost" class="site-host mono">—</div>
+        </div>
+        <div id="siteStatusPill" class="pill pill-neutral">—</div>
+      </div>
+
+      <div id="siteReason" class="site-reason">正在分析当前标签页…</div>
+
+      <div id="siteControls" class="site-controls hidden">
+        <div id="scopeSwitch" class="scope-switch hidden">
+          <button type="button" class="scope-btn active" data-scope="domain">
+            主域名 <span id="scopeDomainLabel" class="mono"></span>
+          </button>
+          <button type="button" class="scope-btn" data-scope="exact">
+            当前主机 <span id="scopeExactLabel" class="mono"></span>
+          </button>
+        </div>
+
+        <div class="site-action-row">
+          <button id="btnSiteProxy" class="btn btn-site-proxy">
+            <span class="dot" style="background: currentColor;"></span>
+            走代理
+          </button>
+          <button id="btnSiteDirect" class="btn btn-site-direct">
+            <span class="dot" style="background: currentColor;"></span>
+            直连
+          </button>
+          <button id="btnSiteRemove" class="btn btn-ghost btn-sm hidden" title="删除此网站的自定义规则，恢复默认策略">
+            移除
+          </button>
+        </div>
+
+        <div id="reloadPrompt" class="reload-prompt hidden">
+          <span id="reloadPromptText">规则已更新</span>
+          <button id="btnPromptReload" class="btn btn-sm btn-primary">刷新当前页</button>
+        </div>
+
+        <label class="auto-reload-row">
+          <input type="checkbox" id="chkAutoReload" />
+          <span>切换网站代理状态后自动刷新当前页</span>
+        </label>
+      </div>
+    </section>
+
+    <footer class="popup-footer">
+      <div id="footerSummary" class="footer-summary">0 条分流规则</div>
+      <button id="btnFooterOptions" class="link-btn">管理规则与设置 →</button>
+    </footer>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
