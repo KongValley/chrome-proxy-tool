@@ -5,7 +5,7 @@
 ## 核心功能
 
 - **一键控制当前网页**：在工具栏弹窗实时显示当前标签页的路由状态（走代理 / 直连 / 命中哪条规则），支持一键将**主域名**或**当前精确主机**设为走代理、直连或移除规则。
-- **本页其他域名**：查看图片、脚本、接口等资源使用的主机，单独设置代理、直连或移除精确规则。例如，网页可以直连，图片 CDN 走代理。规则对所有访问该主机的网页生效。
+- **本页其他域名**：查看图片、脚本、接口等资源使用的主机，单独设置代理、直连或移除精确规则；也可以一键将未走代理的其他域名全部加入代理规则。例如，网页可以直连，图片 CDN 走代理。规则对所有访问该主机的网页生效。
 - **四种工作模式**：
   - `直接连接`：所有网页直连
   - `智能分流`：基于实时编译的 PAC 脚本按规则路由（支持默认直连白名单模式或默认走代理黑名单模式）
@@ -35,7 +35,7 @@ Chrome 可能复用同一代理的认证信息。扩展提交过认证信息后�
 
 ## 导入常用代理规则
 
-仓库根目录的 [proxypilot-common-sites.json](./proxypilot-common-sites.json) 包含 13 组、46 条域名规则，覆盖 Google、YouTube、ChatGPT、Claude、GitHub、Hugging Face、维基百科、X、Reddit、Instagram、Facebook、Telegram 和 Discord，以及部分资源域名。
+仓库根目录的 [proxypilot-common-sites.json](./proxypilot-common-sites.json) 包含 13 组、50 条域名规则，覆盖 Google、YouTube、ChatGPT、Claude、GitHub、Hugging Face、维基百科、X、Reddit、Instagram、Facebook、Telegram 和 Discord，以及部分资源域名。
 
 在扩展的 **分流规则 → 导入 JSON** 中选择该文件，核对预览后点击 **确认导入**。新规则追加到列表末尾，在智能分流模式下使用当前默认代理节点。重复项自动跳过。遇到冲突时，可跳过或按文件更新动作、节点和启用状态，保留原位置和备注。
 

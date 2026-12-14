@@ -278,6 +278,20 @@ body {
   color: var(--text-muted);
 }
 
+.resource-header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.resource-header-actions .btn {
+  padding: 3px 7px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 #resourceMessage:not(:empty) {
   margin-top: 6px;
 }

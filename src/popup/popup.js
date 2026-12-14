@@ -26,6 +26,7 @@ const els = {
   btnSiteDirect: document.getElementById('btnSiteDirect'),
   btnSiteRemove: document.getElementById('btnSiteRemove'),
   resourceCount: document.getElementById('resourceCount'),
+  btnProxyAllResources: document.getElementById('btnProxyAllResources'),
   resourceList: document.getElementById('resourceList'),
   resourceMessage: document.getElementById('resourceMessage'),
   reloadPrompt: document.getElementById('reloadPrompt'),
@@ -45,6 +46,8 @@ let selectedScope = 'domain'; // 'domain' | 'exact'
 let toastTimer = null;
 let effective = false;
 let refreshId = 0;
+let actionableHosts = [];
+let bulkPending = false;
 
 function showToast(msg) {
   els.toast.textContent = msg;
@@ -212,6 +215,21 @@ function renderResources() {
     remove.classList.toggle('hidden', !removableHosts.has(host));
     if (!row.isConnected) els.resourceList.append(row);
   }
+
+  const actionable = [];
+  for (const [host, group] of hosts) {
+    if (group.routes.size === 1 && group.routes.has('proxy')) continue;
+    if (implicitBypass(host, isWindows)) continue;
+    actionable.push(host);
+  }
+  actionableHosts = actionable;
+  els.btnProxyAllResources.classList.toggle('hidden', hosts.size === 0);
+  els.btnProxyAllResources.disabled = bulkPending || !actionable.length || !currentState.proxies.length;
+  els.btnProxyAllResources.title = !currentState.proxies.length
+    ? '请先配置代理节点'
+    : actionable.length
+      ? `将 ${actionable.length} 个未走代理的域名添加为精确主机代理规则`
+      : '列出的域名均已走代理';
 }
 
 function render() {
@@ -412,7 +430,69 @@ async function handleSiteAction(operation, action = null, resourceHost = '') {
   }
 }
 
+function skippedSummary(skipped) {
+  if (!Array.isArray(skipped) || !skipped.length) return '';
+  return `；跳过 ${skipped.length} 个：${skipped.map(({ host, reason }) => `${host}（${reason}）`).join('、')}`;
+}
+
+async function handleProxyAllResources() {
+  if (bulkPending || !currentState || !currentEval?.manageable || !actionableHosts.length) return;
+  if (currentState.mode === MODES.SYSTEM &&
+      !confirm('将退出系统代理并启用智能分流。所有已有规则将恢复生效，其他网站默认直连。确定切换吗？')) return;
+  const hosts = [...actionableHosts];
+  bulkPending = true;
+  renderResources();
+  let res;
+  try {
+    res = await sendBgMessage({
+      type: 'QUICK_SITE_ACTION',
+      operation: 'upsert',
+      expectedMode: currentState.mode,
+      resourceHosts: hosts,
+      documentId: pageRequests?.documentId,
+      action: RULE_ACTIONS.PROXY,
+      proxyId: null,
+      tabId: currentTab?.id,
+      tabUrl: currentTab?.url,
+    }).catch(error => {
+      showToast(error.message);
+      return null;
+    });
+  } finally {
+    bulkPending = false;
+  }
+  if (!res) {
+    renderResources();
+    return;
+  }
+
+  effective = res.proxyControl.effective;
+  currentState = res.state;
+  currentEval = res.evaluation;
+  render();
+
+  const skipped = skippedSummary(res.skipped);
+  if (!res.changed) {
+    els.reloadPrompt.classList.add('hidden');
+    if (skipped) showToast(`未添加新的代理规则${skipped}`);
+    else showToast(effective ? '当前配置无需修改' : '配置未生效，请查看诊断');
+    return;
+  }
+  if (res.reloadError) {
+    els.reloadPromptText.textContent = `规则已保存，自动刷新失败：${res.reloadError}${skipped}`;
+    els.reloadPrompt.classList.remove('hidden');
+  } else if (!currentState.settings?.autoReloadOnToggle) {
+    const suffix = res.switchedMode ? '（已自动切换至智能分流）' : '';
+    els.reloadPromptText.textContent = `已将 ${res.added} 个域名设为走代理${suffix}${skipped}`;
+    els.reloadPrompt.classList.remove('hidden');
+  } else {
+    els.reloadPrompt.classList.add('hidden');
+    showToast(`已将 ${res.added} 个域名设为走代理，已请求刷新当前页${skipped}`);
+  }
+}
+
 // Event listeners
+els.btnProxyAllResources.addEventListener('click', handleProxyAllResources);
 els.modeGrid.addEventListener('click', async (e) => {
   const btn = e.target.closest('.mode-btn');
   if (!btn || !currentState) return;

@@ -365,7 +365,101 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     .catch(err => appendError({ error: '快捷切换失败', details: err.message }));
 });
 
+async function quickResourceBatch(message) {
+  const state = await getState();
+  if (message.expectedMode && message.expectedMode !== state.mode) {
+    throw new Error('工作模式已变化，请重新操作');
+  }
+  if (state.mode === MODES.SYSTEM && !message.expectedMode) {
+    throw new Error('请确认退出系统代理并启用智能分流');
+  }
+  if (message.operation && message.operation !== 'upsert') {
+    throw new Error('不支持的资源规则操作');
+  }
+  if (message.action !== RULE_ACTIONS.PROXY) {
+    throw new Error('仅支持批量加入代理规则');
+  }
+  if (!state.proxies.length) throw new Error('请先配置代理节点');
+  if (message.proxyId && !state.proxies.some(p => p.id === message.proxyId)) {
+    throw new Error('指定的代理节点已删除，请重新选择');
+  }
+  const hosts = [...new Set((message.resourceHosts || []).map(canonicalHost).filter(Boolean))];
+  if (!hosts.length) throw new Error('没有可添加的其他域名');
+
+  const tab = await chrome.tabs.get(message.tabId);
+  const page = await getPageRequests(tab);
+  if (!tab || !message.tabUrl || tab.url !== message.tabUrl ||
+      !page || page.documentId !== message.documentId) {
+    throw new Error('页面请求已变化，请重新打开弹窗');
+  }
+  const pageHost = parseUrlInfo(tab.url).host;
+  const originByHost = new Map();
+  for (const origin of Object.keys(page.origins || {})) {
+    const host = parseUrlInfo(origin).host;
+    if (!host) continue;
+    if (!originByHost.has(host)) originByHost.set(host, []);
+    originByHost.get(host).push(origin);
+  }
+  for (const host of hosts) {
+    if (host === pageHost || !originByHost.has(host)) {
+      throw new Error('页面请求已变化，请重新打开弹窗');
+    }
+  }
+
+  let next = state;
+  let switchedMode = false;
+  const added = [];
+  const skipped = [];
+  for (const host of hosts) {
+    if (implicitBypass(host, isWindows)) {
+      skipped.push({ host, reason: 'Chrome 内置直连' });
+      continue;
+    }
+    const outcome = upsertSiteRule(next, {
+      targetHost: host,
+      matchType: RULE_TYPES.EXACT,
+      action: RULE_ACTIONS.PROXY,
+      proxyId: message.proxyId || null,
+    });
+    if (outcome.conflict) {
+      skipped.push({ host, reason: `直连白名单 ${outcome.conflict}` });
+      continue;
+    }
+    const blocked = originByHost.get(host)
+      .map(origin => evaluateUrl(outcome.state, origin))
+      .find(check => check.route !== RULE_ACTIONS.PROXY);
+    if (blocked) {
+      skipped.push({
+        host,
+        reason: blocked.matchedBypass ? `直连白名单 ${blocked.matchedBypass}` : '无法设为走代理',
+      });
+      continue;
+    }
+    next = outcome.state;
+    switchedMode = switchedMode || Boolean(outcome.switchedMode);
+    if (outcome.changed) added.push(host);
+  }
+
+  const evaluation = evaluateUrl(next, message.tabUrl);
+  if (!added.length) {
+    const proxyControl = await getProxyControlStatus();
+    proxyControl.effective = stateIsEffective(state, proxyControl);
+    return { ok: true, state, proxyControl, changed: false, switchedMode: false, evaluation, added: 0, skipped };
+  }
+  const saved = await commitState(next);
+  let reloadError = '';
+  if (saved.state.settings.autoReloadOnToggle && typeof message.tabId === 'number') {
+    try {
+      await chrome.tabs.reload(message.tabId);
+    } catch (error) {
+      reloadError = error.message || '刷新失败';
+    }
+  }
+  return { ...saved, changed: true, switchedMode, evaluation, reloadError, added: added.length, skipped };
+}
+
 async function quickSiteAction(message) {
+  if (Array.isArray(message.resourceHosts)) return quickResourceBatch(message);
   const state = await getState();
   const { operation, targetHost, matchType, action, tabId, tabUrl } = message;
   if (message.expectedMode && message.expectedMode !== state.mode) throw new Error('工作模式已变化，请重新操作');

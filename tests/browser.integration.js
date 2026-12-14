@@ -188,6 +188,40 @@ test('popup lists page resources and routes only the chosen image host', async t
   assert.deepEqual(errors, []);
 });
 
+test('popup bulk-adds proxy rules for all unproxied resource hosts', async t => {
+  const hits = [];
+  const port = await localEndpoint(t, 'direct', hits);
+  const proxyPort = await localEndpoint(t, 'proxy', hits);
+  const { context, page, send, status, errors } = await launch();
+  t.after(() => context.close());
+  const { state } = await status();
+  state.proxies[0].port = proxyPort;
+  assert.ok((await send({ type: 'SAVE_STATE', state })).ok);
+  const probe = await context.newPage();
+  await probe.goto(`http://www.news.test:${port}/article`);
+  const popupOpened = context.waitForEvent('page');
+  await page.evaluate(() => chrome.tabs.create({ active: false, url: 'src/popup/popup.html' }));
+  const popup = await popupOpened;
+  await popup.waitForSelector('.resource-row');
+  assert.equal(await popup.locator('.resource-row').count(), 2);
+  assert.equal(await popup.locator('#btnProxyAllResources').isVisible(), true);
+  assert.equal(await popup.locator('#btnProxyAllResources').isDisabled(), false);
+  await popup.locator('#btnProxyAllResources').click();
+  await popup.locator('#reloadPrompt').waitFor({ state: 'visible' });
+  assert.match(await popup.locator('#reloadPromptText').innerText(), /2 个域名/);
+  const updated = await status();
+  assert.deepEqual(
+    updated.state.rules.map(r => [r.type, r.pattern, r.action]).sort(),
+    [['exact', 'img.cdn.test', 'proxy'], ['exact', 'static.news.test', 'proxy']]
+  );
+  assert.equal(await popup.locator('#btnProxyAllResources').isDisabled(), true);
+  hits.length = 0;
+  await Promise.all([probe.waitForEvent('load'), popup.locator('#btnPromptReload').click()]);
+  assert.ok(hits.some(([route, host]) => route === 'proxy' && host === `img.cdn.test:${port}`));
+  assert.ok(hits.some(([route, host]) => route === 'proxy' && host === `static.news.test:${port}`));
+  assert.deepEqual(errors, []);
+});
+
 test('JSON import previews and merges only rules, respecting local exceptions and disabled entries', async t => {
   const { context, page, send, status, errors } = await launch();
   t.after(() => context.close());

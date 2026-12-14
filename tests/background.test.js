@@ -108,6 +108,40 @@ test('resource shortcuts validate the page and all observed ports before updatin
   onTabRemoved(tab.id);
 });
 
+test('batch resource shortcut adds exact proxy rules and skips bypass or implicit conflicts', async t => {
+  const { change, send, onRequest, storage, commit } = await setup(t);
+  const tab = { id: 8, url: 'https://www.news.test/' };
+  chrome.tabs.get = async () => tab;
+  const request = (type, url) => onRequest({ tabId: tab.id, type, url, frameId: 0, documentId: 'first' });
+  commit(tab.id, 'first', tab.url);
+  request('image', 'https://img.test/avatar.png');
+  request('script', 'https://cdn.test/app.js');
+  request('image', 'https://office.test:444/photo.png');
+  request('image', 'http://127.0.0.1/pixel.gif');
+  const original = storage[STORAGE_KEY].bypassList;
+  assert.ok((await change({ type: 'SET_BYPASS', original, entries: [...original, 'office.test:444'] })).ok);
+  const batch = {
+    type: 'QUICK_SITE_ACTION', operation: 'upsert', action: 'proxy',
+    resourceHosts: ['img.test', 'cdn.test', 'office.test', '127.0.0.1'],
+    tabId: tab.id, tabUrl: tab.url, documentId: 'first', expectedMode: 'direct',
+  };
+  assert.match((await send({ ...batch, documentId: 'old' })).error, /页面请求已变化/);
+  assert.match((await send({ ...batch, expectedMode: 'global' })).error, /工作模式已变化/);
+  assert.equal(storage[STORAGE_KEY].rules.length, 0);
+  const result = await send(batch);
+  assert.ok(result.ok, result.error);
+  assert.equal(result.added, 2);
+  assert.equal(result.switchedMode, true);
+  assert.deepEqual(result.skipped.map(item => item.host).sort(), ['127.0.0.1', 'office.test']);
+  assert.equal(storage[STORAGE_KEY].mode, 'auto');
+  assert.equal(storage[STORAGE_KEY].autoDefaultAction, 'direct');
+  assert.deepEqual(
+    storage[STORAGE_KEY].rules.map(r => [r.type, r.pattern, r.action]).sort(),
+    [['exact', 'cdn.test', 'proxy'], ['exact', 'img.test', 'proxy']]
+  );
+  assert.match(result.skipped.find(item => item.host === 'office.test').reason, /office\.test:444/);
+});
+
 test('page requests are isolated by tab and ignore late requests after a same-origin navigation', async t => {
   const { onRequest, onTabRemoved, send, commit } = await setup(t);
   const tab = { id: 4, url: 'https://news.test/' };

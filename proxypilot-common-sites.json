@@ -475,6 +475,46 @@
       "enabled": true,
       "note": "常用网站 · Discord",
       "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_discord_media",
+      "pattern": "discord.media",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Discord 语音与延迟检测",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_discordsays_com",
+      "pattern": "discordsays.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Discord 活动与小游戏",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_discord_new",
+      "pattern": "discord.new",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Discord 服务器模板",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_discord_gift",
+      "pattern": "discord.gift",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Discord 礼物链接",
+      "createdAt": 1797210458980
     }
   ],
   "bypassList": [
