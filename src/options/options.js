@@ -972,6 +972,8 @@ $('btnResetAll').addEventListener('click', async () => {
   await persistChange({ type: 'SAVE_STATE', state: createDefaultState() }, '已恢复初始默认设置');
 });
 
+$('sidebarVersion').textContent = `v${chrome.runtime.getManifest().version} · Manifest V3`;
+
 // Initialize
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes[STORAGE_KEY] && !pendingChanges) {
