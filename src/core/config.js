@@ -198,7 +198,7 @@ function importRules(state, change) {
       replacements.set(prior, { ...prior, action: rule.action, proxyId: rule.proxyId, enabled: rule.enabled });
     }
   }
-  if (change.append) {
+  if (change.type === 'IMPORT_JSON_RULES') {
     const existing = state.rules.map(rule => replacements.get(rule) ?? rule);
     return { ...state, rules: [...existing, ...plan.insert] };
   }
@@ -227,6 +227,8 @@ export function changeConfig(state, change) {
       requireValid(JSON.stringify(state.bypassList) === JSON.stringify(change.original),
         '其他页面已修改白名单，请重新加载后核对');
       return { ...state, bypassList: change.entries };
+    case 'IMPORT_JSON_RULES':
+      return importRules(state, change);
     case 'ADD_RULES':
       if (change.deduplicate) return importRules(state, change);
       return { ...state, rules: [...change.rules, ...rules] };

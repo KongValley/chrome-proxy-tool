@@ -109,7 +109,11 @@ async function persistChange(change, toastMsg = '') {
     return res;
   } catch (err) {
     await refreshDiagnostics().catch(console.error);
-    showToast(`保存失败：${err.message}`);
+    if (change.type === 'IMPORT_JSON_RULES' && err.message === '未知配置操作') {
+      showToast('请在 chrome://extensions/ 中重新加载 ProxyPilot，再打开分流规则导入 JSON');
+    } else {
+      showToast(`保存失败：${err.message}`);
+    }
     return null;
   } finally {
     pendingChanges--;
@@ -835,9 +839,9 @@ $('btnConfirmBatch').addEventListener('click', async () => {
   }
   const rules = items.map(item => ({ id: generateId('rule'), ...item, createdAt: Date.now() }));
   $('btnConfirmBatch').disabled = true;
-  const result = await persistChange({
-    type: 'ADD_RULES', rules, deduplicate: true, resolution, snapshot, append: Boolean(jsonRules),
-  });
+  // A cached older worker would prepend ADD_RULES and override existing exceptions.
+  const command = jsonRules ? { type: 'IMPORT_JSON_RULES' } : { type: 'ADD_RULES', deduplicate: true };
+  const result = await persistChange({ ...command, rules, resolution, snapshot });
   $('btnConfirmBatch').disabled = false;
   if (!result) return;
   if (!jsonRules) $('batchTextarea').value = '';
