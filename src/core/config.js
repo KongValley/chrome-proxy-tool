@@ -1,4 +1,4 @@
-import { MODES, RULE_ACTIONS, SCHEMA_VERSION, normalizeState } from './defaults.js';
+import { MODES, RULE_ACTIONS, RULE_TYPES, SCHEMA_VERSION, normalizeState } from './defaults.js';
 import { normalizePattern, validateProxy, validateRule } from './domain.js';
 import { normalizeBypass } from './hosts.js';
 
@@ -125,6 +125,29 @@ function deleteProxy(state, change) {
   };
 }
 
+export function parseRuleImport(raw) {
+  const rules = Array.isArray(raw) ? raw : raw?.rules;
+  requireValid(Array.isArray(rules), '请选择包含 rules 的配置文件或 JSON 规则数组');
+  requireValid(rules.length, '文件中的规则列表为空');
+  return rules.map((entry, index) => {
+    const item = typeof entry === 'string' ? { pattern: entry } : entry;
+    const label = `第 ${index + 1} 条规则`;
+    requireValid(typeof item?.pattern === 'string' &&
+      (item.enabled === undefined || typeof item.enabled === 'boolean') &&
+      (item.note == null || typeof item.note === 'string') &&
+      (item.proxyId == null || typeof item.proxyId === 'string'), `${label}字段格式错误`);
+    const { type = RULE_TYPES.DOMAIN, action = RULE_ACTIONS.PROXY, enabled = true } = item;
+    const pattern = normalizePattern(item.pattern, type);
+    const check = validateRule({ type, pattern, action });
+    requireValid(check.valid, `${label}：${check.error}`);
+    return {
+      type, pattern, action, enabled,
+      proxyId: action === RULE_ACTIONS.PROXY ? item.proxyId?.trim() || null : null,
+      note: item.note?.trim() ?? '',
+    };
+  });
+}
+
 export function planImport(existing, incoming) {
   const key = rule => `${rule.type}|${rule.pattern}`;
   const byTarget = new Map();
@@ -150,7 +173,7 @@ export function planImport(existing, incoming) {
       continue;
     }
     snapshot.push([target, prior.id, prior.action, prior.proxyId, prior.enabled]);
-    if (prior.action !== rule.action || !prior.enabled) actionConflicts++;
+    if (prior.action !== rule.action || prior.enabled !== rule.enabled) actionConflicts++;
     else if (prior.proxyId !== rule.proxyId) proxyConflicts++;
     else {
       duplicates++;
@@ -167,17 +190,23 @@ function importRules(state, change) {
     requireValid(JSON.stringify(plan.snapshot) === JSON.stringify(change.snapshot),
       '已有规则已变化，请重新核对导入预览');
   }
-  if (!plan.conflicts.length || change.resolution === 'skip') {
-    return { ...state, rules: [...plan.insert, ...state.rules] };
+  const replace = plan.conflicts.length && change.resolution === 'replace';
+  requireValid(!plan.conflicts.length || replace || change.resolution === 'skip', '请选择如何处理冲突规则');
+  const replacements = new Map();
+  if (replace) {
+    for (const { prior, rule } of plan.conflicts) {
+      replacements.set(prior, { ...prior, action: rule.action, proxyId: rule.proxyId, enabled: rule.enabled });
+    }
   }
-  requireValid(change.resolution === 'replace', '请选择如何处理冲突规则');
-  const replaced = new Set(plan.conflicts.map(({ prior }) => prior.id));
+  if (change.append) {
+    const existing = state.rules.map(rule => replacements.get(rule) ?? rule);
+    return { ...state, rules: [...existing, ...plan.insert] };
+  }
+  if (!replace) return { ...state, rules: [...plan.insert, ...state.rules] };
   const incoming = new Map(plan.insert.map(rule => [rule, rule]));
-  for (const { prior, rule } of plan.conflicts) {
-    incoming.set(rule, { ...prior, action: rule.action, proxyId: rule.proxyId, enabled: true });
-  }
+  for (const { prior, rule } of plan.conflicts) incoming.set(rule, replacements.get(prior));
   const updated = change.rules.map(rule => incoming.get(rule)).filter(Boolean);
-  return { ...state, rules: [...updated, ...state.rules.filter(rule => !replaced.has(rule.id))] };
+  return { ...state, rules: [...updated, ...state.rules.filter(rule => !replacements.has(rule))] };
 }
 
 // Apply each command to the latest committed state, including changes from other pages.

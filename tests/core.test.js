@@ -30,7 +30,7 @@ import {
   upsertSiteRule,
 } from '../src/core/matcher.js';
 import { buildChromeProxyConfig, generatePacScript } from '../src/core/pac.js';
-import { changeConfig, deletionImpact, editChange, parseConfig, planImport } from '../src/core/config.js';
+import { changeConfig, deletionImpact, editChange, parseConfig, parseRuleImport, planImport } from '../src/core/config.js';
 
 function runPac(state, url) {
   const script = generatePacScript(state);
@@ -261,6 +261,28 @@ test('deletion checks latest references and requires explicit reassignment', () 
   assert.throws(() => changeConfig(state, { ...command, replacement: stale }), /替代节点已修改/);
   state.rules.push({ ...state.rules[0], id: 'new', proxyId: null });
   assert.throws(() => changeConfig(state, command), /重新确认/);
+});
+
+test('JSON rule imports validate every entry and copy only routing fields', () => {
+  const rules = parseRuleImport([
+    'https://GitHub.com/docs',
+    { id: 'old', type: 'exact', pattern: 'docs.github.com', action: 'direct', proxyId: 'old', enabled: false, note: '例外' },
+    { type: 'wildcard', pattern: '*.example.org', proxyId: 'spare' },
+    { type: 'regex', pattern: '^https://example' },
+  ]);
+  assert.equal(rules[0].pattern, 'github.com');
+  assert.equal(rules[0].action, 'proxy');
+  assert.deepEqual(rules[1], {
+    type: 'exact', pattern: 'docs.github.com', action: 'direct', enabled: false, proxyId: null, note: '例外',
+  });
+  assert.equal(rules[2].proxyId, 'spare');
+  assert.equal(rules[3].type, 'regex');
+  assert.deepEqual(parseRuleImport({ rules }), rules);
+  for (const invalid of [null, {}, [], { rules: 'a.test' }, [null], [{ pattern: 'bad host' }],
+    [{ pattern: 'a.test', enabled: 'false' }], [{ pattern: 'a.test', action: 'invalid' }]]) {
+    assert.throws(() => parseRuleImport(invalid));
+  }
+  assert.throws(() => parseRuleImport(['a.test', { type: 'regex', pattern: '[' }]), /第 2 条规则/);
 });
 
 test('import keeps exceptions first, checks preview and separates duplicates and conflicts', () => {

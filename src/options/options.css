@@ -364,6 +364,18 @@ body {
   gap: 8px;
 }
 
+.rule-imports {
+  flex-shrink: 0;
+  white-space: nowrap;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 680px) {
+  #tab-rules .page-header {
+    flex-direction: column;
+  }
+}
+
 .rules-list {
   display: flex;
   flex-direction: column;
@@ -635,6 +647,19 @@ body {
   box-shadow: var(--shadow-md);
   max-height: calc(100vh - 40px);
   overflow: auto;
+}
+
+.modal:has(#jsonImportFields:not(.hidden)) {
+  max-width: 740px;
+}
+
+#jsonFileName {
+  overflow-wrap: anywhere;
+}
+
+#jsonRulePreview {
+  font-size: 12px;
+  line-height: 22px;
 }
 
 dialog.modal {

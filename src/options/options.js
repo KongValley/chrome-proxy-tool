@@ -7,7 +7,7 @@ import {
   createDefaultState,
   generateId,
 } from '../core/defaults.js';
-import { deletionImpact, editChange, parseConfig, planImport, validateProxyDependencies } from '../core/config.js';
+import { deletionImpact, editChange, parseConfig, parseRuleImport, planImport, validateProxyDependencies } from '../core/config.js';
 import { parseBypass } from '../core/hosts.js';
 import { STORAGE_KEY } from '../core/storage.js';
 import {
@@ -46,6 +46,7 @@ let errorLogs = [];
 let editingRule = null;
 let editingProxy = null;
 let batchPlan = null;
+let jsonRules = null;
 let selectedProxyColor = PROXY_COLORS[0];
 let toastTimer = null;
 let pageIndex = 0;
@@ -638,17 +639,45 @@ async function refreshDiagnostics() {
   renderAll();
 }
 
-function updateBatchPreview() {
-  const text = $('batchTextarea').value;
-  const action = $('batchAction').value;
-  const proxyId = $('batchProxyId').value || null;
-  const items = parseBatchLines(text, action, proxyId);
+function planJsonImport() {
+  const nodes = new Map(state.proxies.map(proxy => [proxy.id, proxy.name]));
+  let missing = 0;
+  const items = jsonRules.map(rule => {
+    if (!rule.proxyId || nodes.has(rule.proxyId)) return rule;
+    missing++;
+    return { ...rule, proxyId: null };
+  });
   const plan = planImport(state.rules, items);
-  if (JSON.stringify(batchPlan?.snapshot) !== JSON.stringify(plan.snapshot)) $('batchResolution').value = '';
-  batchPlan = plan;
-  $('batchConflictWrap').classList.toggle('hidden', !plan.conflicts.length);
-  $('batchPreviewInfo').textContent = text.trim()
-    ? `新增 ${plan.insert.length} 条，重复 ${plan.duplicates} 条，动作或启用状态冲突 ${plan.actionConflicts} 条，节点冲突 ${plan.proxyConflicts} 条。`
+  const statuses = new Map(plan.insert.map(rule => [rule, '新增']));
+  for (const { rule } of plan.conflicts) statuses.set(rule, '冲突');
+  const preview = $('jsonRulePreview');
+  preview.value = items.map(rule => {
+    const status = statuses.get(rule) ?? '重复';
+    const route = rule.action === RULE_ACTIONS.DIRECT ? '直连' : `代理 · ${nodes.get(rule.proxyId) ?? '默认节点'}`;
+    const note = rule.note ? ` · ${rule.note}` : '';
+    return `${status}  ${rule.enabled ? '' : '[停用] '}${rule.pattern}  ${RULE_TYPE_LABELS[rule.type]} · ${route}${note}`;
+  }).join('\n');
+  preview.setSelectionRange(0, 0);
+  preview.scrollTop = 0;
+  $('jsonImportNotice').textContent = missing ? `${missing} 条规则指定的节点在本地不存在，将跟随默认代理。` : '';
+  return { ...plan, items };
+}
+
+function updateBatchPreview() {
+  const previous = batchPlan?.snapshot;
+  if (jsonRules) {
+    batchPlan = planJsonImport();
+  } else {
+    const items = parseBatchLines($('batchTextarea').value, $('batchAction').value, $('batchProxyId').value || null);
+    batchPlan = { ...planImport(state.rules, items), items };
+  }
+  const { items, snapshot, conflicts, insert, duplicates, actionConflicts, proxyConflicts } = batchPlan;
+  if (JSON.stringify(previous) !== JSON.stringify(snapshot)) $('batchResolution').value = '';
+  $('batchConflictWrap').classList.toggle('hidden', !conflicts.length);
+  const repeated = items.length - insert.length - conflicts.length - duplicates;
+  const fileHint = jsonRules && repeated ? `文件内有 ${repeated} 条同目标规则，仅取首条。` : '';
+  $('batchPreviewInfo').textContent = items.length
+    ? `新增 ${insert.length} 条，重复 ${duplicates} 条，动作或启用状态冲突 ${actionConflicts} 条，节点冲突 ${proxyConflicts} 条。${fileHint}`
     : '等待输入规则…';
 }
 
@@ -729,16 +758,50 @@ $('btnRunTester').addEventListener('click', runUrlTester);
 $('testerUrlInput').addEventListener('input', runUrlTester);
 
 // Batch modal
-$('btnOpenBatchModal').addEventListener('click', () => {
+function openBatchModal(rules = null, filename = '') {
+  jsonRules = rules;
+  const isJson = Boolean(rules);
+  $('batchTitle').textContent = isJson ? '导入 JSON 分流规则' : '批量导入分流规则';
+  $('jsonFileName').textContent = filename;
+  $('jsonImportFields').classList.toggle('hidden', !isJson);
+  for (const id of ['batchInstructions', 'batchDefaults', 'batchTextarea']) {
+    $(id).classList.toggle('hidden', isJson);
+  }
   populateProxyDropdowns();
   $('batchResolution').value = '';
+  $('batchResolution').querySelector('[value="replace"]').textContent = isJson
+    ? '按文件更新动作、节点和启用状态，保留原备注和位置'
+    : '覆盖并启用冲突规则，保留备注';
   $('batchModal').classList.remove('hidden');
-  $('batchTextarea').focus();
   updateBatchPreview();
+  $(isJson ? 'jsonRulePreview' : 'batchTextarea').focus();
+}
+
+$('btnOpenBatchModal').addEventListener('click', () => openBatchModal());
+$('btnImportRules').addEventListener('click', () => {
+  $('rulesFileInput').value = '';
+  $('rulesFileInput').click();
+});
+$('rulesFileInput').addEventListener('change', async (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    const rules = parseRuleImport(data);
+    if (event.target.files[0] === file && $('batchModal').classList.contains('hidden')) {
+      openBatchModal(rules, file.name);
+    }
+  } catch (error) {
+    showToast(error instanceof SyntaxError ? '导入失败：JSON 格式错误' : `导入失败：${error.message}`);
+  }
 });
 
 function closeBatchModal() {
+  if ($('btnConfirmBatch').disabled) return;
   $('batchModal').classList.add('hidden');
+  jsonRules = null;
+  batchPlan = null;
+  $('jsonRulePreview').value = '';
 }
 
 $('btnCloseBatchModal').addEventListener('click', closeBatchModal);
@@ -754,24 +817,30 @@ $('batchTextarea').addEventListener('input', updateBatchPreview);
 $('batchProxyId').addEventListener('change', updateBatchPreview);
 
 $('btnConfirmBatch').addEventListener('click', async () => {
-  const action = $('batchAction').value;
-  const proxyId = action === RULE_ACTIONS.PROXY ? ($('batchProxyId').value || null) : null;
-  const parsed = parseBatchLines($('batchTextarea').value, action, proxyId);
-  if (parsed.length === 0) {
+  const { items, conflicts, snapshot, insert } = batchPlan;
+  if (!items.length) {
     showToast('未识别到有效规则');
     return;
   }
 
   const resolution = $('batchResolution').value;
-  if (batchPlan.conflicts.length && !resolution) {
+  if (conflicts.length && !resolution) {
     showToast('请选择覆盖或跳过冲突规则');
     return;
   }
-  const { conflicts, snapshot } = batchPlan;
-  const rules = parsed.map(item => ({ id: generateId('rule'), ...item, createdAt: Date.now() }));
-  const result = await persistChange({ type: 'ADD_RULES', rules, deduplicate: true, resolution, snapshot });
+  if (!insert.length && (!conflicts.length || resolution === 'skip')) {
+    closeBatchModal();
+    showToast('已跳过重复或冲突的规则，没有新增规则');
+    return;
+  }
+  const rules = items.map(item => ({ id: generateId('rule'), ...item, createdAt: Date.now() }));
+  $('btnConfirmBatch').disabled = true;
+  const result = await persistChange({
+    type: 'ADD_RULES', rules, deduplicate: true, resolution, snapshot, append: Boolean(jsonRules),
+  });
+  $('btnConfirmBatch').disabled = false;
   if (!result) return;
-  $('batchTextarea').value = '';
+  if (!jsonRules) $('batchTextarea').value = '';
   closeBatchModal();
   showToast(`新增 ${result.added} 条，${resolution === 'replace' ? '覆盖' : '跳过冲突'} ${conflicts.length} 条`);
 });

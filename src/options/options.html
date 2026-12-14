@@ -87,14 +87,23 @@
             <h1>分流规则</h1>
             <p class="page-desc">规则按从上到下的顺序匹配，命中第一条启用规则即生效。未命中任何规则时执行下方默认策略。</p>
           </div>
-          <button id="btnOpenBatchModal" class="btn">
-            <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M12 3v12" />
-              <polyline points="7 10 12 15 17 10" />
-              <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
-            </svg>
-            <span>批量导入域名</span>
-          </button>
+          <div class="toolbar-right rule-imports">
+            <button id="btnImportRules" class="btn" title="从 JSON 配置或规则数组导入分流规则">
+              <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M10 11l-3 3 3 3m4-6 3 3-3 3" />
+              </svg>
+              <span>导入 JSON</span>
+            </button>
+            <input id="rulesFileInput" type="file" accept=".json,application/json" hidden />
+            <button id="btnOpenBatchModal" class="btn">
+              <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3v12" />
+                <polyline points="7 10 12 15 17 10" />
+                <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+              </svg>
+              <span>批量导入域名</span>
+            </button>
+          </div>
         </div>
 
         <div class="panel-card">
@@ -436,9 +445,9 @@
 
   <!-- Batch Import Modal -->
   <div id="batchModal" class="modal-backdrop hidden">
-    <div class="modal">
+    <div class="modal" role="dialog" aria-labelledby="batchTitle">
       <div class="modal-header">
-        <div class="card-title">批量导入分流规则</div>
+        <div id="batchTitle" class="card-title">批量导入分流规则</div>
         <button id="btnCloseBatchModal" class="icon-btn" aria-label="关闭">
           <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <line x1="18" y1="6" x2="6" y2="18" />
@@ -447,10 +456,16 @@
         </button>
       </div>
       <div class="modal-body">
-        <p class="card-sub" style="margin: 0 0 10px;">
+        <div id="jsonImportFields" class="hidden">
+          <div id="jsonFileName" class="card-title"></div>
+          <p class="card-sub">仅导入分流规则。新规则追加到列表末尾，已有规则优先匹配。</p>
+          <textarea id="jsonRulePreview" class="textarea mono" rows="9" readonly aria-label="JSON 规则预览"></textarea>
+          <div id="jsonImportNotice" class="card-sub"></div>
+        </div>
+        <p id="batchInstructions" class="card-sub" style="margin: 0 0 10px;">
           每行输入一条规则，支持纯域名（<span class="mono">github.com</span>）、通配符（<span class="mono">*.google.com</span>）、完整网址、正则（<span class="mono">/regex/</span>）以及 AutoProxy 语法（<span class="mono">||example.com</span>、<span class="mono">@@||direct.com</span>）。以 <span class="mono">#</span> 或 <span class="mono">!</span> 开头的注释行将被忽略。
         </p>
-        <div class="grid-2" style="margin-bottom: 10px;">
+        <div id="batchDefaults" class="grid-2" style="margin-bottom: 10px;">
           <div>
             <label class="field-label" for="batchAction">默认路由动作</label>
             <select id="batchAction" class="select">

@@ -188,6 +188,58 @@ test('popup lists page resources and routes only the chosen image host', async t
   assert.deepEqual(errors, []);
 });
 
+test('JSON import previews and merges only rules, respecting local exceptions and disabled entries', async t => {
+  const { context, page, send, status, errors } = await launch();
+  t.after(() => context.close());
+  const local = createDefaultState();
+  local.proxies[0].port = 8999;
+  local.settings.autoReloadOnToggle = true;
+  local.bypassList.push('work.test');
+  local.rules = [
+    { id: 'keep', type: 'exact', pattern: 'mail.example.org', action: 'direct', enabled: true },
+    { id: 'local', type: 'domain', pattern: 'old.test', action: 'direct', enabled: true, note: '本地备注' },
+  ];
+  const saved = await send({ type: 'SAVE_STATE', state: local });
+  assert.ok(saved.ok, saved.error);
+  await page.waitForFunction(() => document.querySelector('#navRuleCount').textContent === '2');
+  const backup = createDefaultState();
+  backup.mode = 'global';
+  backup.rules = [
+    { id: 'keep', type: 'domain', pattern: 'example.org', action: 'proxy', enabled: true, note: '新增' },
+    { id: 'other', type: 'domain', pattern: 'old.test', action: 'proxy', enabled: false },
+  ];
+  async function choose(data) {
+    const picker = page.waitForEvent('filechooser');
+    await page.getByRole('button', { name: '导入 JSON' }).click();
+    await (await picker).setFiles({ name: 'rules.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(data)) });
+  }
+  await choose(backup);
+  await page.waitForSelector('#batchPreviewInfo:has-text("新增 1 条")');
+  assert.match(await page.locator('#jsonRulePreview').inputValue(), /停用.*old.test/);
+  await page.click('#btnCancelBatch');
+  assert.deepEqual((await status()).state, saved.state);
+  await choose(backup);
+  await page.selectOption('#batchResolution', 'skip');
+  await page.click('#btnConfirmBatch');
+  await page.waitForSelector('#batchModal', { state: 'hidden' });
+  const merged = (await status()).state;
+  assert.deepEqual({ ...merged, rules: merged.rules.slice(0, 2) }, saved.state);
+  assert.equal(merged.rules[2].note, '新增');
+  assert.notEqual(merged.rules[2].id, 'keep');
+  await choose(backup.rules);
+  await page.waitForSelector('#batchPreviewInfo:has-text("重复 1 条")');
+  await page.selectOption('#batchResolution', 'replace');
+  await page.click('#btnConfirmBatch');
+  await page.waitForSelector('#batchModal', { state: 'hidden' });
+  const updated = (await status()).state;
+  assert.equal(updated.rules.length, 3);
+  assert.deepEqual(updated.rules[1], { ...saved.state.rules[1], action: 'proxy', enabled: false });
+  await choose(['good.test', { pattern: 'bad host' }]);
+  await page.waitForSelector('#toast.show:has-text("第 2 条规则")');
+  assert.deepEqual((await status()).state, updated);
+  assert.deepEqual(errors, []);
+});
+
 test('Chromium extension routing and multi-page configuration', async t => {
   const hits = [];
   const directPort = await localEndpoint(t, 'direct', hits);
