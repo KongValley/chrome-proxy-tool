@@ -1,0 +1,493 @@
+{
+  "version": 1,
+  "mode": "auto",
+  "autoDefaultAction": "direct",
+  "activeProxyId": "proxy_local_default",
+  "proxies": [
+    {
+      "id": "proxy_local_default",
+      "name": "本地代理",
+      "scheme": "http",
+      "host": "127.0.0.1",
+      "port": 7890,
+      "username": "",
+      "password": "",
+      "color": "#2563eb"
+    }
+  ],
+  "rules": [
+    {
+      "id": "rule_google_com",
+      "pattern": "google.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Google / Gmail / Gemini",
+      "createdAt": 1797210458979
+    },
+    {
+      "id": "rule_google_com_hk",
+      "pattern": "google.com.hk",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Google / Gmail / Gemini",
+      "createdAt": 1797210458979
+    },
+    {
+      "id": "rule_googleapis_com",
+      "pattern": "googleapis.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Google / Gmail / Gemini",
+      "createdAt": 1797210458979
+    },
+    {
+      "id": "rule_gstatic_com",
+      "pattern": "gstatic.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Google / Gmail / Gemini",
+      "createdAt": 1797210458979
+    },
+    {
+      "id": "rule_googleusercontent_com",
+      "pattern": "googleusercontent.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Google / Gmail / Gemini",
+      "createdAt": 1797210458979
+    },
+    {
+      "id": "rule_youtube_com",
+      "pattern": "youtube.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · YouTube",
+      "createdAt": 1797210458979
+    },
+    {
+      "id": "rule_youtu_be",
+      "pattern": "youtu.be",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · YouTube",
+      "createdAt": 1797210458979
+    },
+    {
+      "id": "rule_youtube-nocookie_com",
+      "pattern": "youtube-nocookie.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · YouTube",
+      "createdAt": 1797210458979
+    },
+    {
+      "id": "rule_ytimg_com",
+      "pattern": "ytimg.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · YouTube",
+      "createdAt": 1797210458979
+    },
+    {
+      "id": "rule_googlevideo_com",
+      "pattern": "googlevideo.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · YouTube",
+      "createdAt": 1797210458979
+    },
+    {
+      "id": "rule_ggpht_com",
+      "pattern": "ggpht.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · YouTube",
+      "createdAt": 1797210458979
+    },
+    {
+      "id": "rule_chatgpt_com",
+      "pattern": "chatgpt.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · ChatGPT / OpenAI",
+      "createdAt": 1797210458979
+    },
+    {
+      "id": "rule_openai_com",
+      "pattern": "openai.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · ChatGPT / OpenAI",
+      "createdAt": 1797210458979
+    },
+    {
+      "id": "rule_oaistatic_com",
+      "pattern": "oaistatic.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · ChatGPT / OpenAI",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_oaiusercontent_com",
+      "pattern": "oaiusercontent.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · ChatGPT / OpenAI",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_claude_ai",
+      "pattern": "claude.ai",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Claude / Anthropic",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_claude_com",
+      "pattern": "claude.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Claude / Anthropic",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_anthropic_com",
+      "pattern": "anthropic.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Claude / Anthropic",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_claudeusercontent_com",
+      "pattern": "claudeusercontent.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Claude / Anthropic",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_github_com",
+      "pattern": "github.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · GitHub",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_githubusercontent_com",
+      "pattern": "githubusercontent.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · GitHub",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_githubassets_com",
+      "pattern": "githubassets.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · GitHub",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_githubcopilot_com",
+      "pattern": "githubcopilot.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · GitHub",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_huggingface_co",
+      "pattern": "huggingface.co",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Hugging Face",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_hf_co",
+      "pattern": "hf.co",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Hugging Face",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_wikipedia_org",
+      "pattern": "wikipedia.org",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Wikipedia / 维基百科",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_wikimedia_org",
+      "pattern": "wikimedia.org",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Wikipedia / 维基百科",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_x_com",
+      "pattern": "x.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · X / Twitter",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_twitter_com",
+      "pattern": "twitter.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · X / Twitter",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_t_co",
+      "pattern": "t.co",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · X / Twitter",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_twimg_com",
+      "pattern": "twimg.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · X / Twitter",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_reddit_com",
+      "pattern": "reddit.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Reddit",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_redd_it",
+      "pattern": "redd.it",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Reddit",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_redditstatic_com",
+      "pattern": "redditstatic.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Reddit",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_redditmedia_com",
+      "pattern": "redditmedia.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Reddit",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_instagram_com",
+      "pattern": "instagram.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Instagram",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_cdninstagram_com",
+      "pattern": "cdninstagram.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Instagram",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_facebook_com",
+      "pattern": "facebook.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Facebook",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_facebook_net",
+      "pattern": "facebook.net",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Facebook",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_fbcdn_net",
+      "pattern": "fbcdn.net",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Facebook",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_telegram_org",
+      "pattern": "telegram.org",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Telegram",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_t_me",
+      "pattern": "t.me",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Telegram",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_discord_com",
+      "pattern": "discord.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Discord",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_discord_gg",
+      "pattern": "discord.gg",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Discord",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_discordapp_com",
+      "pattern": "discordapp.com",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Discord",
+      "createdAt": 1797210458980
+    },
+    {
+      "id": "rule_discordapp_net",
+      "pattern": "discordapp.net",
+      "type": "domain",
+      "action": "proxy",
+      "proxyId": null,
+      "enabled": true,
+      "note": "常用网站 · Discord",
+      "createdAt": 1797210458980
+    }
+  ],
+  "bypassList": [
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "<local>",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16"
+  ],
+  "settings": {
+    "autoReloadOnToggle": false,
+    "enableContextMenu": true
+  }
+}
