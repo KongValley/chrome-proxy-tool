@@ -4,6 +4,7 @@ import { changeConfig, parseConfig, validateProxyDependencies } from '../core/co
 import { canonicalHost, parseBypass } from '../core/hosts.js';
 import { evaluateUrl, implicitBypass, isWindows, removeSiteRule, upsertSiteRule } from '../core/matcher.js';
 import { buildChromeProxyConfig, generatePacScript } from '../core/pac.js';
+import { observePageRequests } from './page-requests.js';
 import {
   appendError,
   clearErrors,
@@ -311,6 +312,7 @@ async function initializeExtension() {
 
 chrome.runtime.onInstalled.addListener(() => enqueue(initializeExtension).catch(console.error));
 chrome.runtime.onStartup.addListener(() => enqueue(initializeExtension).catch(console.error));
+const getPageRequests = observePageRequests(getState);
 
 chrome.proxy.settings.onChange?.addListener(async () => {
   await writes;
@@ -370,7 +372,17 @@ async function quickSiteAction(message) {
   if (state.mode === MODES.SYSTEM && operation !== 'remove' && !message.expectedMode) {
     throw new Error('请确认退出系统代理并启用智能分流');
   }
-  const host = parseUrlInfo(tabUrl).host || canonicalHost(targetHost);
+  let targetUrls = tabUrl ? [tabUrl] : [];
+  if (message.resource) {
+    const tab = await chrome.tabs.get(tabId);
+    const page = await getPageRequests(tab);
+    targetUrls = Object.keys(page?.origins || {}).filter(origin => parseUrlInfo(origin).host === targetHost);
+    if (matchType !== RULE_TYPES.EXACT || !targetUrls.length || tab.url !== tabUrl ||
+        page.documentId !== message.documentId) {
+      throw new Error('页面请求已变化，请重新打开弹窗');
+    }
+  }
+  const host = parseUrlInfo(targetUrls[0]).host || canonicalHost(targetHost);
   if (action === RULE_ACTIONS.PROXY && implicitBypass(host, isWindows)) {
     throw new Error('Chrome 对此地址内置直连，无法通过网站规则启用代理');
   }
@@ -381,20 +393,30 @@ async function quickSiteAction(message) {
     ? removeSiteRule(state, targetHost, matchType)
     : upsertSiteRule(state, { targetHost, matchType, action, proxyId: message.proxyId });
   if (result.conflict) throw new Error(`请先调整直连白名单中的 ${result.conflict}`);
-  const evaluation = tabUrl ? evaluateUrl(result.state, tabUrl) : null;
-  if (operation !== 'remove' && evaluation && evaluation.route !== action) {
-    throw new Error(evaluation.matchedBypass ? `请先调整直连白名单中的 ${evaluation.matchedBypass}` : '请先配置代理节点');
+  if (operation !== 'remove') {
+    for (const url of targetUrls) {
+      const check = evaluateUrl(result.state, url);
+      if (check.route !== action) {
+        throw new Error(check.matchedBypass ? `请先调整直连白名单中的 ${check.matchedBypass}` : '请先配置代理节点');
+      }
+    }
   }
+  const evaluation = tabUrl ? evaluateUrl(result.state, tabUrl) : null;
   if (!result.changed) {
     const proxyControl = await getProxyControlStatus();
     proxyControl.effective = stateIsEffective(state, proxyControl);
     return { ok: true, state, proxyControl, changed: false, evaluation };
   }
   const saved = await commitState(result.state);
+  let reloadError = '';
   if (saved.state.settings.autoReloadOnToggle && typeof tabId === 'number') {
-    await chrome.tabs.reload(tabId).catch(console.error);
+    try {
+      await chrome.tabs.reload(tabId);
+    } catch (error) {
+      reloadError = error.message || '刷新失败';
+    }
   }
-  return { ...saved, changed: true, switchedMode: Boolean(result.switchedMode), evaluation };
+  return { ...saved, changed: true, switchedMode: Boolean(result.switchedMode), evaluation, reloadError };
 }
 
 // Proxy authentication handler for proxies configured with username/password
@@ -451,7 +473,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const evaluation = activeTab ? evaluateUrl(state, activeTab.url) : null;
         proxyControl.effective = stateIsEffective(state, proxyControl);
         if (routingError) proxyControl.error = routingError;
-        sendResponse({ ok: true, state, proxyControl, errors, activeTab, evaluation });
+        const pageRequests = message.includeRequests ? await getPageRequests(activeTab) : undefined;
+        sendResponse({ ok: true, state, proxyControl, errors, activeTab, evaluation, pageRequests });
         return;
       }
 

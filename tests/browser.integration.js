@@ -12,6 +12,40 @@ import { STORAGE_KEY } from '../src/core/storage.js';
 async function localEndpoint(t, label, hits) {
   const server = http.createServer((req, res) => {
     hits.push([label, req.headers.host]);
+    if (req.url === '/no-content') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (req.url === '/first' || req.url === '/second') {
+      const port = server.address().port;
+      const name = req.url.slice(1);
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<!doctype html><img src="http://${name}.cdn.test:${port}/photos/1.png">
+        <script>addEventListener('pageshow', event => document.title = String(event.persisted))</script>`);
+      return;
+    }
+    if (req.url === '/frames' || req.url === '/child') {
+      const port = server.address().port;
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(req.url === '/frames'
+        ? `<iframe src="http://frame.test:${port}/child"></iframe>`
+        : `<img src="http://child-img.test:${port}/photo.png">`);
+      return;
+    }
+    if (req.url === '/article') {
+      const port = server.address().port;
+      res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
+      res.end(`<!doctype html><img src="http://img.cdn.test:${port}/a.png?private=1">
+        <img src="http://img.cdn.test:${port}/b.png"><img src="/local.png">
+        <script src="http://static.news.test:${port}/app.js"></script>`);
+      return;
+    }
+    if (req.url.endsWith('/app.js')) {
+      res.writeHead(200, { 'Content-Type': 'application/javascript' });
+      res.end();
+      return;
+    }
     if (label === 'proxy' && req.headers.host.endsWith('auth.test')) {
       const received = req.headers['proxy-authorization'];
       const account = ['first', 'second'].find(id =>
@@ -43,12 +77,13 @@ async function localEndpoint(t, label, hits) {
   return server.address().port;
 }
 
-async function launch(profile = '') {
+async function launch(profile = '', enableBfcache = false) {
   const ext = process.cwd();
   const context = await chromium.launchPersistentContext(profile, {
     channel: 'chromium',
     executablePath: process.env.CHROMIUM_PATH,
     headless: true,
+    ignoreDefaultArgs: enableBfcache ? ['--disable-back-forward-cache'] : [],
     args: [
       `--disable-extensions-except=${ext}`, `--load-extension=${ext}`,
       '--disable-background-networking',
@@ -66,6 +101,92 @@ async function launch(profile = '') {
   const status = () => send({ type: 'GET_STATUS' });
   return { context, page, worker, send, status, errors };
 }
+
+test('committed documents survive BFCache and cancelled navigation and isolate iframe resources', async t => {
+  const port = await localEndpoint(t, 'direct', []);
+  const { context, send, errors } = await launch('', true);
+  t.after(() => context.close());
+  const probe = await context.newPage();
+  const base = `http://news.test:${port}`;
+  async function resources() {
+    const status = await send({ type: 'GET_STATUS', includeRequests: true });
+    assert.ok(status.ok, status.error);
+    return status.pageRequests;
+  }
+  await probe.goto(base + '/first');
+  const first = await resources();
+  assert.deepEqual(Object.keys(first.origins), [`http://first.cdn.test:${port}`]);
+  await probe.goto(base + '/second');
+  const second = await resources();
+  assert.deepEqual(Object.keys(second.origins), [`http://second.cdn.test:${port}`]);
+  await probe.goBack({ waitUntil: 'commit' });
+  await probe.waitForFunction(() => document.title === 'true');
+  assert.equal((await resources()).documentId, first.documentId);
+  await assert.rejects(probe.goto(base + '/no-content'), /ERR_ABORTED/);
+  await probe.evaluate(port => fetch(`http://late.cdn.test:${port}/data`, { mode: 'no-cors' }).then(() => {}), port);
+  assert.deepEqual(Object.keys((await resources()).origins), [`http://first.cdn.test:${port}`, `http://late.cdn.test:${port}`]);
+  await probe.goForward({ waitUntil: 'commit' });
+  await probe.waitForFunction(() => document.title === 'true');
+  assert.equal((await resources()).documentId, second.documentId);
+  await probe.goto(base + '/frames');
+  assert.deepEqual(Object.keys((await resources()).origins).sort(), [`http://child-img.test:${port}`, `http://frame.test:${port}`]);
+  assert.deepEqual(errors, []);
+});
+
+test('popup lists page resources and routes only the chosen image host', async t => {
+  const hits = [];
+  const port = await localEndpoint(t, 'direct', hits);
+  const proxyPort = await localEndpoint(t, 'proxy', hits);
+  const { context, page, send, status, errors } = await launch();
+  t.after(() => context.close());
+  const { state } = await status();
+  state.proxies[0].port = proxyPort;
+  assert.ok((await send({ type: 'SAVE_STATE', state })).ok);
+  const probe = await context.newPage();
+  await probe.goto(`http://www.news.test:${port}/article`);
+  const popupOpened = context.waitForEvent('page');
+  await page.evaluate(() => chrome.tabs.create({ active: false, url: 'src/popup/popup.html' }));
+  const popup = await popupOpened;
+  const image = popup.locator('[data-host="img.cdn.test"]');
+  await image.waitFor();
+  assert.equal(await popup.locator('.resource-row').count(), 2);
+  assert.match(await image.innerText(), /图片 · 直连/);
+  assert.match(await popup.locator('[data-host="static.news.test"]').innerText(), /脚本/);
+  const initialButton = await image.locator('.btn-site-proxy').elementHandle();
+  await probe.evaluate(port => fetch(`http://api.other.test:${port}/data`, { mode: 'no-cors' }).then(() => {}), port);
+  await popup.waitForSelector('[data-host="api.other.test"]');
+  assert.ok(await initialButton.evaluate(button => button.isConnected));
+  assert.doesNotMatch(JSON.stringify(await page.evaluate(() => chrome.storage.session.get())), /private|a\.png/);
+  await image.getByText('代理', { exact: true }).click();
+  await image.locator('.btn-site-proxy.is-active').waitFor();
+  assert.match(await popup.locator('#siteStatusPill').innerText(), /直连/);
+  assert.deepEqual((await status()).state.rules.map(r => [r.pattern, r.type]), [['img.cdn.test', 'exact']]);
+  hits.length = 0;
+  await Promise.all([probe.waitForEvent('load'), popup.locator('#btnPromptReload').click()]);
+  assert.ok(hits.some(([route, host]) => route === 'proxy' && host === `img.cdn.test:${port}`));
+  assert.ok(hits.some(([route, host]) => route === 'direct' && host === `static.news.test:${port}`));
+  await image.getByText('直连', { exact: true }).click();
+  await image.locator('.btn-site-direct.is-active').waitFor();
+  await image.getByText('移除').click();
+  await image.getByText('移除').waitFor({ state: 'hidden' });
+  assert.equal((await status()).state.rules.length, 0);
+  state.rules = [{ id: 'photos', type: 'wildcard', pattern: `http://*.cdn.test:${port}/photos/*`, action: 'proxy', enabled: true }];
+  assert.ok((await send({ type: 'SAVE_STATE', state })).ok);
+  await image.getByText('图片 · 需刷新').waitFor();
+  await probe.goto(`http://www.news.test:${port}/first`);
+  const photos = popup.locator('[data-host="first.cdn.test"]');
+  await photos.getByText('图片 · 走代理').waitFor();
+  assert.ok(hits.some(([route, host]) => route === 'proxy' && host === `first.cdn.test:${port}`));
+  await probe.evaluate(port => fetch(`http://first.cdn.test:${port}/public/data`, { mode: 'no-cors' }).then(() => {}), port);
+  await photos.getByText(/多种路由/).waitFor();
+  await photos.getByText('直连', { exact: true }).click();
+  await photos.locator('.btn-site-direct.is-active').waitFor();
+  await photos.getByText('移除').click();
+  await photos.getByText(/多种路由/).waitFor();
+  await probe.goto(`http://www.news.test:${port}/next`);
+  await popup.locator('.resource-row').first().waitFor({ state: 'detached' });
+  assert.deepEqual(errors, []);
+});
 
 test('Chromium extension routing and multi-page configuration', async t => {
   const hits = [];

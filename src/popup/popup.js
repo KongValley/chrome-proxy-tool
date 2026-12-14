@@ -1,5 +1,5 @@
 import { MODES, RULE_ACTIONS, RULE_TYPES } from '../core/defaults.js';
-import { findExactTargetRule, implicitBypass, isSiteBypass, isWindows } from '../core/matcher.js';
+import { evaluateUrl, findExactTargetRule, implicitBypass, isSiteBypass, isWindows, pathRuleVersion } from '../core/matcher.js';
 import { STORAGE_KEY } from '../core/storage.js';
 
 const els = {
@@ -25,6 +25,9 @@ const els = {
   btnSiteProxy: document.getElementById('btnSiteProxy'),
   btnSiteDirect: document.getElementById('btnSiteDirect'),
   btnSiteRemove: document.getElementById('btnSiteRemove'),
+  resourceCount: document.getElementById('resourceCount'),
+  resourceList: document.getElementById('resourceList'),
+  resourceMessage: document.getElementById('resourceMessage'),
   reloadPrompt: document.getElementById('reloadPrompt'),
   reloadPromptText: document.getElementById('reloadPromptText'),
   btnPromptReload: document.getElementById('btnPromptReload'),
@@ -37,6 +40,7 @@ const els = {
 let currentState = null;
 let currentTab = null;
 let currentEval = null;
+let pageRequests = null;
 let selectedScope = 'domain'; // 'domain' | 'exact'
 let toastTimer = null;
 let effective = false;
@@ -94,6 +98,8 @@ function describeReason(ev, state) {
         : '全局代理模式，但尚未配置可用的代理服务器。';
     case 'bypass_list':
       return `命中直连白名单：${ev.matchedBypass}`;
+    case 'path_rules_changed':
+      return '路径匹配记录不足，请刷新页面重新检测。';
     case 'no_proxy_configured':
       return '未配置可用的代理服务器，已回退为直连。请先添加代理节点。';
     case 'rule_match': {
@@ -117,6 +123,94 @@ function describeReason(ev, state) {
     }
     default:
       return '';
+  }
+}
+
+function canRemove(targetHost, matchType) {
+  if (currentState.mode === MODES.GLOBAL) {
+    return currentState.bypassList.some(entry => isSiteBypass(entry, targetHost, matchType));
+  }
+  return Boolean(findExactTargetRule(currentState.rules, targetHost, matchType));
+}
+
+const resourceLabels = {
+  image: '图片', stylesheet: '样式', script: '脚本', font: '字体',
+  xmlhttprequest: '接口', sub_frame: '子页面', media: '音视频', websocket: 'WebSocket',
+  ping: '上报', object: '对象',
+};
+
+function createResourceRow(host) {
+  const row = document.createElement('div');
+  row.className = 'resource-row';
+  row.dataset.host = host;
+  const info = document.createElement('div');
+  info.className = 'resource-info';
+  const name = document.createElement('div');
+  name.className = 'resource-name mono';
+  name.textContent = host;
+  const detail = document.createElement('div');
+  detail.className = 'resource-hint';
+  info.append(name, detail);
+  row.append(info);
+  for (const [action, text] of [['proxy', '代理'], ['direct', '直连'], ['remove', '移除']]) {
+    const button = document.createElement('button');
+    button.className = `btn btn-sm btn-site-${action}`;
+    button.textContent = text;
+    button.title = action === 'remove' ? `移除 ${host} 的精确规则` : `将 ${host} 设为${text}`;
+    button.addEventListener('click', () => {
+      if (action === 'remove') handleSiteAction('remove', null, host);
+      else handleSiteAction('upsert', action, host);
+    });
+    row.append(button);
+  }
+  return row;
+}
+
+function renderResources() {
+  const hosts = new Map();
+  const version = pathRuleVersion(currentState.rules);
+  for (const [origin, entry] of Object.entries(pageRequests?.origins || {})) {
+    let matches = entry.matches || [undefined];
+    if (entry.matches && entry.version !== version) matches = [null];
+    for (const match of matches) {
+      const ev = evaluateUrl(currentState, origin, match);
+      if (!ev.manageable || ev.host === currentEval.host) continue;
+      if (!hosts.has(ev.host)) hosts.set(ev.host, { types: new Set(), routes: new Set(), reasons: new Set() });
+      const group = hosts.get(ev.host);
+      for (const type of entry.types) group.types.add(resourceLabels[type] || '其他');
+      group.routes.add(ev.route);
+      group.reasons.add(`${origin} · ${describeReason(ev, currentState)}`);
+    }
+  }
+  els.resourceCount.textContent = hosts.size ? `(${hosts.size})` : '';
+  els.resourceMessage.textContent = !hosts.size
+    ? '暂未检测到其他域名，可刷新当前页重新检测。'
+    : pageRequests.truncated ? `仅显示前 ${Object.keys(pageRequests.origins).length} 个请求来源涉及的域名。` : '';
+  const removableHosts = new Set(currentState.mode === MODES.GLOBAL
+    ? currentState.bypassList
+    : currentState.rules.filter(rule => rule.type === RULE_TYPES.EXACT).map(rule => rule.pattern));
+  const rows = new Map();
+  for (const row of [...els.resourceList.children]) {
+    if (hosts.has(row.dataset.host)) rows.set(row.dataset.host, row);
+    else row.remove();
+  }
+  for (const [host, group] of hosts) {
+    const row = rows.get(host) || createResourceRow(host);
+    const [info, proxy, direct, remove] = row.children;
+    const title = [...group.reasons].join('\n');
+    if (info.title !== title) info.title = title;
+    let route = '';
+    if (effective && group.routes.size === 1) route = group.routes.values().next().value;
+    if (effective && group.routes.has('unknown')) route = 'unknown';
+    const status = { proxy: '走代理', direct: '直连', system: '系统代理', unknown: '需刷新' }[route];
+    const detail = `${[...group.types].join('、')} · ${status || (effective ? '多种路由' : '配置未生效')}`;
+    if (info.lastChild.textContent !== detail) info.lastChild.textContent = detail;
+    proxy.classList.toggle('is-active', route === 'proxy');
+    direct.classList.toggle('is-active', route === 'direct');
+    proxy.toggleAttribute('disabled', !currentState.proxies.length || implicitBypass(host, isWindows));
+    direct.toggleAttribute('disabled', currentState.mode === MODES.DIRECT);
+    remove.classList.toggle('hidden', !removableHosts.has(host));
+    if (!row.isConnected) els.resourceList.append(row);
   }
 }
 
@@ -212,13 +306,8 @@ function render() {
 
     // Show Remove button if a custom rule or bypass entry exists for selected target
     const { targetHost, matchType } = getTargetHostAndType();
-    let hasRemovable = false;
-    if (state.mode === MODES.GLOBAL) {
-      hasRemovable = state.bypassList.some(entry => isSiteBypass(entry, targetHost, matchType));
-    } else {
-      hasRemovable = Boolean(findExactTargetRule(state.rules, targetHost, matchType));
-    }
-    els.btnSiteRemove.classList.toggle('hidden', !hasRemovable);
+    els.btnSiteRemove.classList.toggle('hidden', !canRemove(targetHost, matchType));
+    renderResources();
   }
 
   els.chkAutoReload.checked = Boolean(state.settings?.autoReloadOnToggle);
@@ -229,9 +318,14 @@ function render() {
 
 async function loadInitialStatus() {
   const request = ++refreshId;
-  const res = await sendBgMessage({ type: 'GET_STATUS' });
+  const res = await sendBgMessage({ type: 'GET_STATUS', includeRequests: true });
   if (request !== refreshId) return;
-  const initial = !currentState;
+  const initial = !currentState || currentEval?.host !== res.evaluation?.host;
+  if (pageRequests?.documentId !== res.pageRequests?.documentId) {
+    els.reloadPrompt.classList.add('hidden');
+    els.resourceList.replaceChildren();
+  }
+  pageRequests = res.pageRequests;
   effective = res.proxyControl.effective;
   currentState = res.state;
   currentTab = res.activeTab;
@@ -267,8 +361,10 @@ async function saveAndRefresh(change, toastMsg = '') {
   }
 }
 
-async function handleSiteAction(operation, action = null) {
-  const { targetHost, matchType } = getTargetHostAndType();
+async function handleSiteAction(operation, action = null, resourceHost = '') {
+  const { targetHost, matchType } = resourceHost
+    ? { targetHost: resourceHost, matchType: RULE_TYPES.EXACT }
+    : getTargetHostAndType();
   if (!targetHost) return;
   if (operation !== 'remove' && currentState.mode === MODES.SYSTEM &&
       !confirm('将退出系统代理并启用智能分流。所有已有规则将恢复生效，其他网站默认直连。确定切换吗？')) return;
@@ -277,6 +373,8 @@ async function handleSiteAction(operation, action = null) {
     type: 'QUICK_SITE_ACTION',
     operation,
     expectedMode: currentState.mode,
+    resource: Boolean(resourceHost),
+    documentId: pageRequests?.documentId,
     targetHost,
     matchType,
     action,
@@ -299,14 +397,18 @@ async function handleSiteAction(operation, action = null) {
     showToast(effective ? '当前配置无需修改' : '配置未生效，请查看诊断');
     return;
   }
-  if (!currentState.settings?.autoReloadOnToggle) {
+  if (res.reloadError) {
+    els.reloadPromptText.textContent = `规则已保存，自动刷新失败：${res.reloadError}`;
+    els.reloadPrompt.classList.remove('hidden');
+  } else if (!currentState.settings?.autoReloadOnToggle) {
     const suffix = res.switchedMode ? '（已自动切换至智能分流）' : '';
     els.reloadPromptText.textContent = operation === 'remove'
       ? `已移除 ${targetHost} 的规则`
       : `已将 ${targetHost} 设为${action === RULE_ACTIONS.PROXY ? '走代理' : '直连'}${suffix}`;
     els.reloadPrompt.classList.remove('hidden');
   } else {
-    showToast('已生效并刷新当前页');
+    els.reloadPrompt.classList.add('hidden');
+    showToast('规则已生效，已请求刷新当前页');
   }
 }
 
@@ -338,19 +440,18 @@ els.btnSiteProxy.addEventListener('click', () => handleSiteAction('upsert', RULE
 els.btnSiteDirect.addEventListener('click', () => handleSiteAction('upsert', RULE_ACTIONS.DIRECT));
 els.btnSiteRemove.addEventListener('click', () => handleSiteAction('remove'));
 
-els.btnReloadTab.addEventListener('click', async () => {
-  if (currentTab?.id) {
+async function reloadTab() {
+  if (!currentTab?.id) return;
+  try {
     await sendBgMessage({ type: 'RELOAD_TAB', tabId: currentTab.id });
     els.reloadPrompt.classList.add('hidden');
+  } catch (error) {
+    showToast(`刷新失败：${error.message}`);
   }
-});
+}
 
-els.btnPromptReload.addEventListener('click', async () => {
-  if (currentTab?.id) {
-    await sendBgMessage({ type: 'RELOAD_TAB', tabId: currentTab.id });
-    els.reloadPrompt.classList.add('hidden');
-  }
-});
+els.btnReloadTab.addEventListener('click', reloadTab);
+els.btnPromptReload.addEventListener('click', reloadTab);
 
 els.chkAutoReload.addEventListener('change', async () => {
   if (!currentState) return;
@@ -369,6 +470,24 @@ els.btnViewErrors.addEventListener('click', () => openOptions('diagnostics'));
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes[STORAGE_KEY]) loadInitialStatus().catch(err => showToast(err.message));
+  if (area === 'session' && pageRequests) {
+    const update = changes[`pageRequests:${pageRequests.documentId}`];
+    if (!update) return;
+    pageRequests = update.newValue || { documentId: pageRequests.documentId, origins: {} };
+    renderResources();
+  }
+});
+
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (tabId === currentTab?.id && (change.url || change.status === 'complete')) {
+    loadInitialStatus().catch(err => showToast(err.message));
+  }
+});
+
+chrome.webNavigation.onCommitted.addListener(({ tabId, frameId }) => {
+  if (tabId === currentTab?.id && frameId === 0) {
+    loadInitialStatus().catch(err => showToast(err.message));
+  }
 });
 
 chrome.proxy.settings.onChange.addListener(() => loadInitialStatus().catch(err => showToast(err.message)));

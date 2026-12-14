@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createDefaultState } from '../src/core/defaults.js';
 import { STORAGE_KEY, appendError, clearErrors, loadErrors } from '../src/core/storage.js';
 
-async function setup(t) {
+async function setup(t, sessionQuota = 10485760) {
   const storage = { [STORAGE_KEY]: createDefaultState() };
   const calls = [];
   const status = { levelOfControl: 'controlled_by_this_extension', value: { mode: 'direct' } };
@@ -12,6 +12,10 @@ async function setup(t) {
   let handleAuth;
   let startup;
   let clickMenu;
+  let onRequest;
+  let onCommitted;
+  const frames = new Map();
+  let onTabRemoved;
   const session = {};
   const menus = new Map();
   const unused = { addListener() {} };
@@ -33,24 +37,137 @@ async function setup(t) {
     },
     proxy: { settings, onProxyError: unused },
     storage: { local, session: {
-      async get(keys) { return Object.fromEntries(keys.map(key => [key, session[key]])); },
-      async set(values) { Object.assign(session, values); },
+      QUOTA_BYTES: sessionQuota,
+      async get(keys) {
+        if (keys === null) return structuredClone(session);
+        return Object.fromEntries([].concat(keys).map(key => [key, structuredClone(session[key])]));
+      },
+      async set(values) { Object.assign(session, structuredClone(values)); },
+      async remove(keys) { for (const key of [].concat(keys)) delete session[key]; },
     } },
-    tabs: { onActivated: unused, onUpdated: unused, query: async () => [] },
+    tabs: {
+      onActivated: unused, onUpdated: unused, query: async () => [],
+      onRemoved: { addListener(fn) {
+        onTabRemoved = tabId => {
+          frames.delete(tabId);
+          fn(tabId);
+        };
+      } },
+    },
     contextMenus: {
       onClicked: { addListener(fn) { clickMenu = fn; } },
       async removeAll() { menus.clear(); },
       create(menu) { menus.set(menu.id, menu); },
     },
-    webRequest: { onAuthRequired: { addListener(fn) { handleAuth = fn; } } },
+    webRequest: {
+      onAuthRequired: { addListener(fn) { handleAuth = fn; } },
+      onBeforeRequest: { addListener(fn) { onRequest = fn; } },
+    },
+    webNavigation: {
+      onCommitted: { addListener(fn) { onCommitted = fn; } },
+      getFrame: async ({ tabId }) => frames.get(tabId),
+      getAllFrames: async ({ tabId }) => [frames.get(tabId)].filter(Boolean),
+    },
   };
   t.after(() => { delete globalThis.chrome; });
   await import(`../src/background/service-worker.js?case=${encodeURIComponent(t.name)}`);
   const send = msg => new Promise(resolve => handleMessage(msg, {}, resolve));
   const change = change => send({ type: 'CHANGE_CONFIG', change });
   const auth = details => new Promise(resolve => handleAuth(details, resolve));
-  return { change, send, auth, status, calls, local, settings, storage, startup, clickMenu, menus };
+  function commit(tabId, documentId, url, frameId = 0, parentDocumentId, parentFrameId = 0) {
+    if (!frameId) frames.set(tabId, { documentId, frameId, url });
+    onCommitted({ tabId, documentId, url, frameId, parentDocumentId, parentFrameId });
+  }
+  return { change, send, auth, status, calls, local, settings, storage, startup, clickMenu, menus, onRequest, onTabRemoved, commit, session };
 }
+
+test('resource shortcuts validate the page and all observed ports before updating an exact rule', async t => {
+  const { change, send, onRequest, onTabRemoved, storage, commit } = await setup(t);
+  const tab = { id: 7, url: 'https://www.news.test/' };
+  chrome.tabs.get = async () => tab;
+  const request = (type, url) => onRequest({ tabId: tab.id, type, url, frameId: 0, documentId: 'first' });
+  commit(tab.id, 'first', tab.url);
+  request('image', 'https://img.test/avatar.png');
+  request('script', 'https://img.test:444/app.js');
+  const shortcut = {
+    type: 'QUICK_SITE_ACTION', targetHost: 'img.test', matchType: 'exact', resource: true,
+    action: 'proxy', tabId: tab.id, tabUrl: tab.url, documentId: 'first',
+  };
+  const original = storage[STORAGE_KEY].bypassList;
+  assert.ok((await change({ type: 'SET_BYPASS', original, entries: ['img.test:444'] })).ok);
+  assert.match((await send(shortcut)).error, /img.test:444/);
+  assert.equal(storage[STORAGE_KEY].rules.length, 0);
+  assert.ok((await change({ type: 'SET_BYPASS', original: ['img.test:444'], entries: [] })).ok);
+  const result = await send(shortcut);
+  assert.ok(result.ok, result.error);
+  assert.equal(result.evaluation.route, 'direct');
+  assert.equal(result.state.rules[0].type, 'exact');
+  commit(tab.id, 'second', tab.url);
+  onRequest({ tabId: tab.id, type: 'image', url: 'https://img.test/2', frameId: 0, documentId: 'second' });
+  assert.match((await send(shortcut)).error, /页面请求已变化/);
+  onTabRemoved(tab.id);
+});
+
+test('page requests are isolated by tab and ignore late requests after a same-origin navigation', async t => {
+  const { onRequest, onTabRemoved, send, commit } = await setup(t);
+  const tab = { id: 4, url: 'https://news.test/' };
+  chrome.tabs.query = async () => [tab];
+  const image = (tabId, documentId, host) => onRequest({
+    tabId, documentId, frameId: 0, type: 'image', url: `https://${host}/photo.png`,
+  });
+  const status = () => send({ type: 'GET_STATUS', includeRequests: true });
+  commit(4, 'old', tab.url);
+  commit(5, 'other', tab.url);
+  image(4, 'old', 'img.test');
+  image(5, 'other', 'other.test');
+  assert.deepEqual((await status()).pageRequests.origins, { 'https://img.test': { types: ['image'] } });
+  commit(4, 'child', 'https://child.test', 2, 'old');
+  commit(4, 'new', tab.url);
+  onRequest({ tabId: 4, frameId: 2, documentId: 'child', type: 'image', url: 'https://old-child.test/i' });
+  image(4, 'old', 'late.test');
+  image(4, 'new', 'next.test');
+  assert.deepEqual((await status()).pageRequests.origins, { 'https://next.test': { types: ['image'] } });
+  onTabRemoved(4);
+  onTabRemoved(5);
+  assert.equal((await status()).pageRequests, null);
+});
+
+test('resource cache respects the global budget and retries quota errors without removing proxy session data', async t => {
+  const { commit, session, onRequest } = await setup(t, 8192);
+  session['auth:test'] = 'reserved';
+  const saved = chrome.storage.session.set;
+  const attempts = [];
+  let markFlushed;
+  const flushed = new Promise(resolve => { markFlushed = resolve; });
+  chrome.storage.session.set = async values => {
+    attempts.push(Object.keys(values));
+    if (attempts.length === 1) throw new Error('QUOTA_BYTES exceeded');
+    await saved(values);
+    markFlushed();
+  };
+  for (let tabId = 1; tabId <= 12; tabId++) {
+    const documentId = `doc-${tabId}`;
+    commit(tabId, documentId, 'https://news.test/');
+    onRequest({ tabId, documentId, frameId: 0, type: 'image', url: `https://img${tabId}.test/photo` });
+  }
+  await flushed;
+  assert.ok(attempts[0].length < 12);
+  assert.ok(attempts[1].length < attempts[0].length);
+  assert.ok(session['pageRequests:doc-12']);
+  assert.equal(session['auth:test'], 'reserved');
+});
+
+test('auto reload failure reports a retryable error after saving the rule', async t => {
+  const { change, send, storage } = await setup(t);
+  await change({ type: 'SET_PREFERENCES', settings: { autoReloadOnToggle: true } });
+  chrome.tabs.reload = async () => { throw new Error('tab unavailable'); };
+  const result = await send({
+    type: 'QUICK_SITE_ACTION', targetHost: 'news.test', action: 'proxy', tabId: 3, tabUrl: 'https://news.test/',
+  });
+  assert.ok(result.ok && result.changed);
+  assert.equal(result.reloadError, 'tab unavailable');
+  assert.equal(storage[STORAGE_KEY].rules[0].pattern, 'news.test');
+});
 
 test('rejected settings and failed persistence never report success or replace the saved mode', async t => {
   const { change, send, local, settings, status, calls, storage } = await setup(t);

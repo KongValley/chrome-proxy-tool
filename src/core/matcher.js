@@ -29,6 +29,7 @@ export function compileRules(rules) {
   const domains = Object.create(null);
   const exact = Object.create(null);
   const expressions = [];
+  const pathExpressions = [];
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
     if (!rule || rule.enabled === false || !rule.pattern) continue;
@@ -41,16 +42,21 @@ export function compileRules(rules) {
       try {
         const regex = rule.type === 'regex';
         const re = regex ? new RegExp(pattern, 'i') : wildcardToRegExp(pattern);
-        expressions.push({ i, re, regex, useUrl: pattern.includes('/') });
+        const entry = { i, re, regex, useUrl: pattern.includes('/') };
+        if (regex || entry.useUrl) {
+          entry.pathIndex = pathExpressions.length;
+          pathExpressions.push(entry);
+        }
+        expressions.push(entry);
       } catch {
         // Ignore malformed legacy expressions.
       }
     }
   }
-  return { domains, exact, expressions };
+  return { domains, exact, expressions, pathExpressions };
 }
 
-export function firstRuleIndex(index, url, host) {
+export function firstRuleIndex(index, url, host, observedPathMatch) {
   let best = index.exact[host] ?? Infinity;
   let suffix = host;
   while (suffix) {
@@ -62,6 +68,11 @@ export function firstRuleIndex(index, url, host) {
   }
   for (const entry of index.expressions) {
     if (entry.i >= best) break;
+    if (observedPathMatch !== undefined && entry.pathIndex !== undefined) {
+      if (observedPathMatch === null) return null;
+      if (entry.pathIndex === observedPathMatch) return entry.i;
+      continue;
+    }
     if (entry.regex ? entry.re.test(url) || entry.re.test(host) : entry.re.test(entry.useUrl ? url : host)) {
       return entry.i;
     }
@@ -70,6 +81,34 @@ export function firstRuleIndex(index, url, host) {
 }
 
 const ruleIndexes = new WeakMap();
+
+function ruleIndex(rules) {
+  if (!ruleIndexes.has(rules)) ruleIndexes.set(rules, compileRules(rules));
+  return ruleIndexes.get(rules);
+}
+
+// Keep the first URL-dependent match independently of host rules, so changing
+// or removing a host override can reuse the observation without saving URLs.
+export function observePath(rules, url, host) {
+  const { pathExpressions } = ruleIndex(rules);
+  if (!pathExpressions.length) return -1;
+  const target = pacUrl(url);
+  return pathExpressions.findIndex(entry => entry.re.test(target) || (entry.regex && entry.re.test(host)));
+}
+
+export function pathRuleVersion(rules) {
+  const index = ruleIndex(rules);
+  if (index.version === undefined) {
+    // A cache fingerprint for the ordered expressions, independent of rule actions.
+    let hash = 2166136261;
+    for (const { i } of index.pathExpressions) {
+      const key = JSON.stringify([rules[i].type, rules[i].pattern]);
+      for (let j = 0; j < key.length; j++) hash = Math.imul(hash ^ key.charCodeAt(j), 16777619);
+    }
+    index.version = hash >>> 0;
+  }
+  return index.version;
+}
 
 export const isWindows = globalThis.navigator?.userAgentData?.platform === 'Windows' ||
   /Windows/.test(globalThis.navigator?.userAgent || '');
@@ -174,7 +213,7 @@ export function formatProxyDirective(proxy) {
   }
 }
 
-export function evaluateUrl(state, url) {
+export function evaluateUrl(state, url, observedPathMatch) {
   const info = parseUrlInfo(url);
   if (!info.manageable) {
     return {
@@ -259,8 +298,9 @@ export function evaluateUrl(state, url) {
 
   // Auto Switch (rule-based) mode
   const rules = state.rules || [];
-  if (!ruleIndexes.has(rules)) ruleIndexes.set(rules, compileRules(rules));
-  const rule = rules[firstRuleIndex(ruleIndexes.get(rules), target, info.host)];
+  const position = firstRuleIndex(ruleIndex(rules), target, info.host, observedPathMatch);
+  if (position === null) return { ...info, route: 'unknown', reason: 'path_rules_changed' };
+  const rule = rules[position];
   if (rule) {
     if (rule.action === RULE_ACTIONS.DIRECT) {
       return {

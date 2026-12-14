@@ -24,6 +24,8 @@ import {
   evaluateUrl,
   isIpv4InCidr,
   matchesBypassList,
+  observePath,
+  pathRuleVersion,
   removeSiteRule,
   upsertSiteRule,
 } from '../src/core/matcher.js';
@@ -44,6 +46,25 @@ function runPac(state, url) {
   }
   return sandbox.FindProxyForURL(parsed.href, parsed.hostname);
 }
+
+test('observed resource paths preserve PAC precedence across regex, host and wildcard rules', () => {
+  const state = createDefaultState();
+  state.rules = [
+    { type: 'regex', pattern: '/private/|[?]token=', action: 'direct' },
+    { type: 'wildcard', pattern: '*.cdn.test', action: 'proxy' },
+    { type: 'wildcard', pattern: 'http://*/photos/*', action: 'proxy' },
+  ];
+  for (const url of ['http://a.cdn.test/private/a', 'http://a.cdn.test/a', 'http://img.test/photos/b',
+    'http://img.test/photos/b?token=123', 'http://img.test/other']) {
+    const { hostname, origin } = new URL(url);
+    const observation = observePath(state.rules, url, hostname);
+    assert.equal(evaluateUrl(state, origin, observation).pacReturn, runPac(state, url));
+    const override = upsertSiteRule(state, { targetHost: hostname, matchType: 'exact', action: 'proxy' }).state;
+    assert.equal(pathRuleVersion(override.rules), pathRuleVersion(state.rules));
+    assert.equal(evaluateUrl(override, origin, observation).pacReturn, runPac(override, url));
+  }
+  assert.notEqual(pathRuleVersion(state.rules.slice(1)), pathRuleVersion(state.rules));
+});
 
 test('domain extraction handles standard domains, multi-part TLDs, IPs, and localhost', () => {
   assert.equal(getBaseDomain('shop.example.com.ar'), 'example.com.ar');
