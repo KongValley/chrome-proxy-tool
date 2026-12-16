@@ -97,6 +97,7 @@
       </div>
 
       <div id="siteReason" class="site-reason">正在分析当前标签页…</div>
+      <div id="siteFailures" class="failure-text hidden" role="status"></div>
 
       <div id="siteControls" class="site-controls hidden">
         <div id="scopeSwitch" class="scope-switch hidden">
@@ -130,8 +131,18 @@
               <button id="btnProxyAllResources" class="btn btn-sm btn-primary hidden">全部加代理</button>
             </div>
           </div>
+          <div class="resource-filters hidden" id="resourceFilters" aria-label="资源筛选">
+            <button type="button" class="scope-btn active" data-filter="all">全部</button>
+            <button type="button" class="scope-btn" data-filter="failed">失败</button>
+            <button type="button" class="scope-btn" data-filter="direct">直连</button>
+            <button type="button" class="scope-btn" data-filter="proxy">代理</button>
+          </div>
           <div id="resourceList" class="resource-list"></div>
           <div id="resourceMessage" class="resource-hint"></div>
+          <div id="resourceSelection" class="section-row hidden">
+            <label class="auto-reload-row"><input type="checkbox" id="selectVisible" />全选可添加项</label>
+            <button type="button" id="btnProxySelected" class="btn btn-sm">选中加代理</button>
+          </div>
         </section>
 
         <div id="reloadPrompt" class="reload-prompt hidden">
@@ -146,6 +157,10 @@
       </div>
     </section>
 
+    <div class="section-row popup-undo hidden" id="popupUndo">
+      <button class="link-btn" id="btnHistory" title="查看操作历史">操作历史</button>
+      <button class="link-btn" id="btnUndo">撤销</button>
+    </div>
     <footer class="popup-footer">
       <div id="footerSummary" class="footer-summary">0 条分流规则</div>
       <button id="btnFooterOptions" class="link-btn">管理规则与设置 →</button>

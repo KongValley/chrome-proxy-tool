@@ -31,6 +31,9 @@ import {
 } from '../src/core/matcher.js';
 import { buildChromeProxyConfig, generatePacScript } from '../src/core/pac.js';
 import { changeConfig, deletionImpact, editChange, parseConfig, parseRuleImport, planImport } from '../src/core/config.js';
+import { auditRules } from '../src/core/audit.js';
+import { historyEntry, undoEntry } from '../src/core/history.js';
+import { parseFeed, planSubscription, preserveLocalEdits } from '../src/core/subscriptions.js';
 
 function runPac(state, url) {
   const script = generatePacScript(state);
@@ -126,6 +129,8 @@ test('quick changes leave inherited exemptions and explicit narrower entries int
 test('import rejects unsupported structure, invalid entries and broken references', () => {
   const base = createDefaultState();
   assert.deepEqual(parseConfig(base), base);
+  const legacy = { ...base, settings: { autoReloadOnToggle: false, enableContextMenu: true } };
+  assert.equal(parseConfig(legacy).settings.autoReloadOnBatchProxy, false);
   for (const bad of [
     null, {}, { ...base, version: 9 }, { ...base, mode: 'unknown' },
     { ...base, proxies: [...base.proxies, ...base.proxies] },
@@ -420,6 +425,114 @@ test('buildChromeProxyConfig produces valid Chrome proxy.settings configs for ev
   assert.ok(autoCfg.pacScript.data.includes('function FindProxyForURL'));
 });
 
+test('rule audit distinguishes full coverage, duplicates, partial bypass and disabled rules', () => {
+  const state = normalizeState({ ...createDefaultState(), bypassList: ['*.internal.test', 'https://port.test:443'], rules: [
+    { pattern: 'test', enabled: false },
+    { pattern: 'github.com' },
+    { pattern: 'api.github.com', type: 'exact', action: 'direct' },
+    { pattern: 'github.com' },
+    { pattern: 'a.internal.test' },
+    { pattern: 'port.test', type: 'exact' },
+    { pattern: '*.cdn.test', type: 'wildcard' },
+    { pattern: 'cdn.test' },
+    { pattern: 'sub.cdn.test' },
+    { pattern: 'https://app.test/reports/*', type: 'wildcard' },
+    { pattern: '127.0.0.1', type: 'exact' },
+    { pattern: 'app.test', type: 'exact' },
+    { pattern: 'app.test' },
+  ] });
+  const issues = auditRules(state);
+  assert.deepEqual(state.rules.map(rule => issues.get(rule)?.kind), [
+    undefined, undefined, 'shadow', 'duplicate', 'bypass', 'partial', undefined, undefined,
+    'shadow', 'invalid', 'bypass', undefined, undefined,
+  ]);
+  const api = state.rules[2];
+  assert.equal(issues.get(api).blocker, state.rules[1]);
+  const moved = changeConfig(state, { type: 'MOVE_RULE', id: api.id, targetId: state.rules[1].id });
+  assert.equal(runPac(moved, 'https://api.github.com'), 'DIRECT');
+  assert.equal(auditRules(moved).has(api), false);
+});
+
+test('groups survive old imports, pause independently of rule switches and preserve PAC priority', () => {
+  const legacy = JSON.parse(fs.readFileSync('proxypilot-common-sites.json', 'utf8'));
+  const old = parseConfig(legacy);
+  const state = changeConfig(old, { type: 'CLASSIFY_COMMON' });
+  assert.ok(state.groups.includes('Discord'));
+  assert.ok(state.rules.filter(rule => rule.note.includes('Discord')).every(rule => rule.group === 'Discord'));
+  const github = state.rules.find(rule => rule.pattern === 'github.com');
+  const other = state.rules.find(rule => rule.pattern === 'githubassets.com');
+  other.enabled = false;
+  const paused = changeConfig(state, { type: 'SET_GROUP_PAUSED', group: github.group, paused: true });
+  const renamed = changeConfig(paused, { type: 'RENAME_GROUP', group: github.group, name: '开发' });
+  assert.deepEqual(renamed.pausedGroups, ['开发']);
+  const imported = parseConfig(JSON.parse(JSON.stringify(renamed)));
+  assert.equal(evaluateUrl(imported, 'https://github.com').route, 'direct');
+  assert.equal(runPac(imported, 'https://github.com'), 'DIRECT');
+  assert.equal(upsertSiteRule(imported, { targetHost: 'github.com', action: 'proxy' }).paused, '开发');
+  const resumed = changeConfig(imported, { type: 'SET_GROUP_PAUSED', group: '开发', paused: false });
+  assert.equal(evaluateUrl(resumed, 'https://github.com').route, 'proxy');
+  assert.equal(runPac(resumed, 'https://githubassets.com'), 'DIRECT');
+  assert.deepEqual(resumed.rules.map(rule => rule.id), state.rules.map(rule => rule.id));
+  assert.throws(() => changeConfig(resumed, { type: 'BULK_RULES', ids: [github.id], expected: [github], enabled: false }), /已变化/);
+  const dissolved = changeConfig(renamed, { type: 'DELETE_GROUP', group: '开发' });
+  assert.deepEqual(dissolved.pausedGroups, []);
+  assert.equal(dissolved.rules.find(rule => rule.id === github.id).group, '');
+});
+
+test('history restores batch priority and original actions without overwriting unrelated later work', () => {
+  const state = normalizeState({ ...createDefaultState(), rules: parseBatchLines('a.test\nb.test\nc.test\nd.test') });
+  const original = state.rules[2];
+  const action = { targetHost: 'c.test', matchType: 'domain', action: 'direct' };
+  const changed = upsertSiteRule(state, action).state;
+  const entry = historyEntry(state, changed, {});
+  const edited = changeConfig(changed, { type: 'EDIT_RULE', rule: { id: original.id, note: 'later' } });
+  assert.throws(() => undoEntry(edited, entry), /已再次修改/);
+  const later = changeConfig(changed, { type: 'ADD_RULES', rules: [{ ...original, id: 'new', pattern: 'new.test' }] });
+  const restored = undoEntry(later, entry);
+  assert.deepEqual(restored.rules.slice(1), state.rules);
+  assert.equal(restored.rules[0].pattern, 'new.test');
+  const move = { type: 'MOVE_RULE', id: original.id, targetId: state.rules[0].id };
+  const moved = changeConfig(state, move);
+  assert.deepEqual(undoEntry(moved, historyEntry(state, moved, move)), state);
+  const cleared = { ...state, rules: [] };
+  const removal = historyEntry(state, cleared, { type: 'CLEAR_RULES' });
+  assert.deepEqual(undoEntry(cleared, removal), state);
+  const recreated = upsertSiteRule(cleared, action).state;
+  assert.throws(() => undoEntry(recreated, removal), /已再次修改/);
+  const grouped = { ...state, groups: ['工作'] };
+  const unrelated = { ...grouped, groups: ['工作', '娱乐'] };
+  assert.deepEqual(undoEntry(unrelated, historyEntry(state, grouped, { type: 'CREATE_GROUP' })).groups, ['娱乐']);
+});
+
+test('subscription merging tracks local edits, deletions, source removals and missing node warnings', () => {
+  const state = normalizeState({ ...createDefaultState(), groups: ['代码'], subscriptions: [
+    { id: 'source', name: '测试', url: 'https://feed.test/rules.json', group: '代码' },
+  ], rules: [
+    { pattern: 'local.test', action: 'direct' },
+    { pattern: 'deleted.test', subscriptionId: 'source' },
+    { pattern: 'edited.test', subscriptionId: 'source' },
+    { pattern: 'update.test', subscriptionId: 'source' },
+    { pattern: 'expired.test', subscriptionId: 'source' },
+  ] });
+  const local = preserveLocalEdits(state, { ...state, rules: state.rules.filter((_, i) => i !== 1)
+    .map(rule => rule.pattern === 'edited.test' ? { ...rule, action: 'direct' } : rule) });
+  const items = parseRuleImport(['local.test', 'deleted.test', 'edited.test',
+    { pattern: 'update.test', action: 'direct' }, { pattern: 'new.test', proxyId: 'missing' }]);
+  const plan = planSubscription(local, local.subscriptions[0], items);
+  assert.deepEqual(plan.counts, { added: 1, modified: 1, removed: 1, skipped: 3, warnings: 1 });
+  assert.deepEqual(plan.rules.map(rule => rule.pattern), ['local.test', 'edited.test', 'update.test', 'new.test']);
+  assert.equal(plan.rules[1].subscriptionId, null);
+  assert.equal(plan.rules[2].id, state.rules[3].id);
+  assert.equal(plan.rules[3].group, '代码');
+  const after = parseConfig({ ...local, rules: plan.rules });
+  assert.equal(planSubscription(after, after.subscriptions[0], items).changed, false);
+  const empty = planSubscription(after, after.subscriptions[0], parseFeed({ rules: [] }));
+  assert.equal(empty.counts.removed, 2);
+  assert.equal(empty.counts.warnings, 1);
+  assert.deepEqual(empty.rules.map(rule => rule.pattern), ['local.test', 'edited.test']);
+  assert.throws(() => parseFeed({}));
+});
+
 test('manifest.json is valid and every referenced file exists', () => {
   const root = process.cwd();
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
@@ -451,6 +564,7 @@ test('all DOM element IDs referenced by popup.js and options.js exist in their H
   const pairs = [
     ['src/popup/popup.html', 'src/popup/popup.js'],
     ['src/options/options.html', 'src/options/options.js'],
+    ['src/options/options.html', 'src/options/management.js'],
   ];
 
   for (const [htmlPath, jsPath] of pairs) {

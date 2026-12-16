@@ -278,6 +278,43 @@ body {
   color: var(--text-muted);
 }
 
+.resource-filters {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  padding: 2px;
+  margin: 5px 0 2px;
+  background: var(--surface-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.resource-filters .scope-btn {
+  padding: 4px 2px;
+}
+
+.failure-text, .resource-filters .has-errors {
+  color: var(--danger);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.resource-row input {
+  margin: 0 3px 0 0;
+  accent-color: var(--primary);
+}
+
+#resourceSelection { margin-top: 5px; }
+#btnProxySelected { padding: 3px 8px; font-size: 11px; }
+.popup-undo { gap: 12px; }
+#btnHistory {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: left;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+#btnUndo { flex-shrink: 0; }
+
 .resource-header-actions {
   display: flex;
   align-items: center;

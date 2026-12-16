@@ -18,6 +18,8 @@ async function setup(t, sessionQuota = 10485760) {
   let onTabRemoved;
   const session = {};
   const menus = new Map();
+  const alarms = new Map();
+  let alarmHandler;
   const unused = { addListener() {} };
   const settings = {
     async get() { return structuredClone(status); },
@@ -31,6 +33,12 @@ async function setup(t, sessionQuota = 10485760) {
     async set(data) { Object.assign(storage, structuredClone(data)); },
   };
   globalThis.chrome = {
+    alarms: {
+      onAlarm: { addListener(fn) { alarmHandler = fn; } },
+      get: async name => alarms.get(name),
+      create: async (name, info) => alarms.set(name, { name, ...info }),
+      clear: async name => alarms.delete(name),
+    },
     runtime: {
       onInstalled: unused, onStartup: { addListener(fn) { startup = fn; } },
       onMessage: { addListener(fn) { handleMessage = fn; } },
@@ -78,7 +86,8 @@ async function setup(t, sessionQuota = 10485760) {
     if (!frameId) frames.set(tabId, { documentId, frameId, url });
     onCommitted({ tabId, documentId, url, frameId, parentDocumentId, parentFrameId });
   }
-  return { change, send, auth, status, calls, local, settings, storage, startup, clickMenu, menus, onRequest, onTabRemoved, commit, session };
+  return { change, send, auth, status, calls, local, settings, storage, startup, clickMenu, menus,
+    onRequest, onTabRemoved, commit, session, alarms, alarmHandler };
 }
 
 test('resource shortcuts validate the page and all observed ports before updating an exact rule', async t => {
@@ -140,6 +149,30 @@ test('batch resource shortcut adds exact proxy rules and skips bypass or implici
     [['exact', 'cdn.test', 'proxy'], ['exact', 'img.test', 'proxy']]
   );
   assert.match(result.skipped.find(item => item.host === 'office.test').reason, /office\.test:444/);
+});
+
+test('batch resource proxy reloads only when autoReloadOnBatchProxy is enabled', async t => {
+  const { change, send, onRequest, commit } = await setup(t);
+  const tab = { id: 9, url: 'https://www.news.test/' };
+  chrome.tabs.get = async () => tab;
+  const reloaded = [];
+  chrome.tabs.reload = async tabId => { reloaded.push(tabId); };
+  const request = url => onRequest({ tabId: tab.id, type: 'image', url, frameId: 0, documentId: 'first' });
+  commit(tab.id, 'first', tab.url);
+  request('https://one.test/a.png');
+  request('https://two.test/b.png');
+  const batch = (hosts, expectedMode) => ({
+    type: 'QUICK_SITE_ACTION', operation: 'upsert', action: 'proxy', resourceHosts: hosts,
+    tabId: tab.id, tabUrl: tab.url, documentId: 'first', expectedMode,
+  });
+  await change({ type: 'SET_PREFERENCES', settings: { autoReloadOnToggle: true } });
+  const first = await send(batch(['one.test'], 'direct'));
+  assert.ok(first.ok, first.error);
+  assert.deepEqual(reloaded, []);
+  await change({ type: 'SET_PREFERENCES', settings: { autoReloadOnBatchProxy: true } });
+  const second = await send(batch(['two.test'], 'auto'));
+  assert.ok(second.ok, second.error);
+  assert.deepEqual(reloaded, [tab.id]);
 });
 
 test('page requests are isolated by tab and ignore late requests after a same-origin navigation', async t => {
@@ -335,4 +368,104 @@ test('concurrent logs retain distinct failures, merge repeats and respect cleari
   assert.deepEqual((await loadErrors()).map(r => [r.error, r.count]), [['C', 1], ['A', 2], ['B', 1]]);
   await Promise.all([appendError({ error: 'old' }), clearErrors(), appendError({ error: 'new' })]);
   assert.deepEqual((await loadErrors()).map(r => r.error), ['new']);
+});
+
+test('undo validates subsequent operations, rolls back failed writes and retains only successful history', async t => {
+  const { change, send, local, status } = await setup(t);
+  const read = () => send({ type: 'GET_STATUS', includeHistory: true });
+  const shortcut = await send({ type: 'QUICK_SITE_ACTION', targetHost: 'news.test', action: 'proxy' });
+  const undo = { type: 'UNDO', id: shortcut.undoId };
+  const later = await change({ type: 'SET_PREFERENCES', settings: { autoReloadOnToggle: true } });
+  const write = local.set;
+  local.set = async data => {
+    if (data[STORAGE_KEY]) throw new Error('write failed');
+    return write(data);
+  };
+  assert.equal((await send(undo)).ok, false);
+  assert.equal(status.value.mode, 'pac_script');
+  local.set = write;
+  const res = await send(undo);
+  assert.ok(res.ok, res.error);
+  assert.equal(res.state.mode, 'direct');
+  assert.equal(res.state.rules.length, 0);
+  assert.equal(res.state.settings.autoReloadOnToggle, true);
+  assert.equal((await send(undo)).ok, false);
+  const history = (await read()).history;
+  assert.deepEqual(history.map(entry => entry.undone), [false, true]);
+  assert.equal(history[0].id, later.undoId);
+  assert.equal(history[0].patch, undefined);
+  await send({ type: 'CLEAR_HISTORY' });
+  assert.deepEqual((await read()).history, []);
+});
+
+test('scheduled subscriptions apply changes once, protect exceptions and reject stale previews', async t => {
+  const { change, send, alarms, alarmHandler } = await setup(t);
+  const saved = { id: 'a', name: '站点', url: 'https://feed.test/sites', interval: 1, group: '', enabled: true, autoApply: true };
+  const result = await change({ type: 'SAVE_SUBSCRIPTION', original: null, feed: saved });
+  assert.ok(result.ok, result.error);
+  let requests = 0;
+  let items = ['one.test', 'two.test'];
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async (url, options) => {
+    assert.equal(url, saved.url);
+    assert.equal(options.credentials, 'omit');
+    requests++;
+    return Response.json({ rules: items });
+  };
+  const alarm = [...alarms.values()][0];
+  assert.ok(alarm.periodInMinutes);
+  await alarmHandler(alarm);
+  await alarmHandler(alarm);
+  assert.equal(requests, 1);
+  const status = () => send({ type: 'GET_STATUS', includeHistory: true });
+  const first = await status();
+  assert.deepEqual(first.state.rules.map(rule => rule.pattern), items);
+  assert.equal(first.history.length, 2);
+  assert.equal(first.state.subscriptions[0].check.pending, false);
+  items = ['two.test', 'three.test'];
+  const preview = await send({ type: 'CHECK_SUBSCRIPTION', id: 'a' });
+  assert.ok(preview.check.pending);
+  assert.equal(preview.check.counts.removed, 1);
+  await change({ type: 'DELETE_RULE', id: first.state.rules[1].id });
+  const stale = await send({ type: 'APPLY_SUBSCRIPTION', id: 'a', version: preview.version, items: preview.items });
+  assert.match(stale.error, /重新检查/);
+  const next = await send({ type: 'CHECK_SUBSCRIPTION', id: 'a' });
+  assert.equal(next.check.counts.skipped, 1);
+  const applied = await send({ type: 'APPLY_SUBSCRIPTION', id: 'a', version: next.version, items: next.items });
+  assert.ok(applied.ok, applied.error);
+  assert.deepEqual(applied.state.rules.map(rule => rule.pattern), ['three.test']);
+  const restored = await send({ type: 'UNDO', id: applied.undoId });
+  assert.deepEqual(restored.state.rules.map(rule => rule.pattern), ['one.test']);
+  await alarmHandler(alarm);
+  assert.deepEqual((await status()).state.rules.map(rule => rule.pattern), ['one.test']);
+  assert.match((await change({ type: 'DELETE_SUBSCRIPTION', id: 'a', removeRules: true, ruleIds: [] })).error, /已变化/);
+  const removed = await change({ type: 'DELETE_SUBSCRIPTION', id: 'a', removeRules: false });
+  assert.equal(removed.state.rules[0].subscriptionId, null);
+  assert.equal(alarms.size, 0);
+});
+
+test('a subscription request in flight permits unrelated writes and cannot restore a deleted source', async t => {
+  const { change, send } = await setup(t);
+  const feed = { id: 'x', name: '源', url: 'https://feed.test/x', group: '', interval: 0, enabled: true, autoApply: false };
+  assert.ok((await change({ type: 'SAVE_SUBSCRIPTION', feed, original: null })).ok);
+  let release;
+  let started;
+  const downloading = new Promise(resolve => { started = resolve; });
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = () => new Promise(resolve => {
+    release = resolve;
+    started();
+  });
+  const check = send({ type: 'CHECK_SUBSCRIPTION', id: feed.id });
+  await downloading;
+  assert.ok((await change({ type: 'SET_MODE', mode: 'auto' })).ok);
+  assert.ok((await change({ type: 'DELETE_SUBSCRIPTION', id: 'x' })).ok);
+  release(Response.json(['one.test']));
+  assert.match((await check).error, /已删除/);
+  const { state } = await send({ type: 'GET_STATUS' });
+  assert.equal(state.mode, 'auto');
+  assert.deepEqual(state.subscriptions, []);
+  assert.deepEqual(state.rules, []);
 });

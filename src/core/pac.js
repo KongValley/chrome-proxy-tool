@@ -1,4 +1,4 @@
-import { MODES, RULE_ACTIONS } from './defaults.js';
+import { MODES, RULE_ACTIONS, routingRules } from './defaults.js';
 import { isIpv4 } from './domain.js';
 import { formatBypass, parseBypass } from './hosts.js';
 import {
@@ -12,7 +12,7 @@ export function generatePacScript(state) {
 
   const bypassList = Array.isArray(state.bypassList) ? state.bypassList : [];
 
-  const rules = state.mode === MODES.AUTO ? state.rules || [] : [];
+  const rules = state.mode === MODES.AUTO ? routingRules(state) : [];
   const compiledRules = rules
     .filter((r) => r && r.enabled !== false && r.pattern)
     .map((r) => {

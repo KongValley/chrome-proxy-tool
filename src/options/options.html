@@ -13,7 +13,10 @@
       <div class="sidebar-brand">
         <img src="../../icons/proxypilot.svg" alt="ProxyPilot" class="sidebar-logo" />
         <div>
-          <div class="sidebar-title">ProxyPilot</div>
+          <div class="sidebar-title">
+            ProxyPilot
+            <span id="sidebarVersion" class="sidebar-version"></span>
+          </div>
           <div class="sidebar-sub">Chrome 网页代理管家</div>
         </div>
       </div>
@@ -39,6 +42,18 @@
           <span>分流规则</span>
           <span id="navRuleCount" class="nav-badge">0</span>
         </button>
+        <button class="nav-item" data-tab="groups">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 5h7l2 3h9v12H3zM3 11h18"/>
+          </svg>
+          <span>规则分组</span><span id="navGroupCount" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="subscriptions">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <circle cx="5" cy="19" r="1.5"/><path d="M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16"/>
+          </svg>
+          <span>规则订阅</span><span id="navFeedCount" class="nav-badge hidden"></span>
+        </button>
         <button class="nav-item" data-tab="proxies">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="9" />
@@ -56,6 +71,12 @@
           <span>PAC 与诊断</span>
           <span id="navErrorCount" class="nav-badge nav-badge-danger hidden">0</span>
         </button>
+        <button class="nav-item" data-tab="history">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 12a9 9 0 1 1 2 6M3 5v7h6M12 7v5l4 2"/>
+          </svg>
+          <span>操作历史</span>
+        </button>
         <button class="nav-item" data-tab="settings">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3" />
@@ -64,10 +85,6 @@
           <span>备份与偏好</span>
         </button>
       </nav>
-
-      <div class="sidebar-footer">
-        <div id="sidebarVersion">Manifest V3</div>
-      </div>
     </aside>
 
     <main class="main">
@@ -151,6 +168,7 @@
             </div>
 
             <div class="rule-form-bottom">
+              <select class="select group-select" id="ruleGroup" aria-label="规则分组"></select>
               <input id="ruleNote" class="input" type="text" placeholder="备注（可选，例如：开发文档 / 公司内网）" />
               <div class="form-actions">
                 <button type="button" id="btnCancelEditRule" class="btn hidden">取消编辑</button>
@@ -184,13 +202,30 @@
             <span id="testerRoute"></span>
             <span id="testerDetail"></span>
             <span id="testerPac" class="tester-pac mono"></span>
+            <div id="testerMatches" class="match-list"></div>
           </div>
         </div>
 
-        <div class="panel-card">
+        <div class="panel-card" id="rulePanel">
+          <div class="list-toolbar audit-bar">
+            <div>
+              <div class="card-title">规则体检</div>
+              <div class="card-sub" id="auditSummary" role="status"></div>
+            </div>
+            <div class="toolbar-right">
+              <button class="btn btn-sm hidden" id="showIgnored">恢复忽略项</button>
+              <select class="select compact" id="auditFilter" aria-label="体检结果">
+                <option value="all">全部规则</option><option value="issues">全部问题</option>
+                <option value="shadow">覆盖与冲突</option><option value="duplicate">重复规则</option>
+                <option value="bypass">直连优先</option><option value="invalid">失效规则</option>
+                <option value="disabled">已停用</option>
+              </select>
+            </div>
+          </div>
           <div class="list-toolbar">
             <input id="ruleSearchInput" class="input" type="search" placeholder="搜索域名、规则或备注…" style="max-width: 280px;" />
             <div class="toolbar-right">
+              <select id="ruleFilterGroup" class="select group-select" aria-label="按分组筛选"></select>
               <select id="ruleFilterAction" class="select" style="width: auto;">
                 <option value="all">全部动作</option>
                 <option value="proxy">仅看走代理</option>
@@ -200,6 +235,15 @@
             </div>
           </div>
 
+          <div class="bulk-bar" id="bulkBar">
+            <label><input type="checkbox" id="selectRules" /> 全选筛选结果 <span id="selectedCount"></span></label>
+            <div id="bulkActions" class="toolbar-right hidden">
+              <select id="bulkGroup" class="select group-select" aria-label="目标分组"></select>
+              <button class="btn btn-sm" id="assignGroup">移入分组</button>
+              <button class="btn btn-sm" id="enableSelected">启用</button>
+              <button class="btn btn-sm" id="disableSelected">停用</button>
+            </div>
+          </div>
           <div id="rulesList" class="rules-list"></div>
           <div id="rulePages" class="toolbar-right hidden">
             <button class="btn btn-sm" id="prevPage">上一页</button>
@@ -207,6 +251,54 @@
             <button class="btn btn-sm" id="nextPage">下一页</button>
           </div>
         </div>
+      </section>
+
+      <section id="tab-groups" class="tab-panel">
+        <div class="page-header">
+          <div><h1>规则分组</h1><p class="page-desc">在分流规则中勾选多条规则即可移入分组。暂停整组会保留每条规则的开关。</p></div>
+          <button class="btn hidden" id="classifyCommon">按常用网站备注分组</button>
+        </div>
+        <form class="panel-card inline-form" id="groupForm">
+          <label class="card-title" for="groupName" id="groupTitle">新建分组</label>
+          <input id="groupName" maxlength="64" required class="input" placeholder="例如 AI 工具、开发文档" />
+          <button type="button" class="btn hidden" id="cancelGroup">取消</button>
+          <button type="submit" class="btn btn-primary" id="saveGroup">新建分组</button>
+        </form>
+        <div id="groupList" class="panel-card record-list"></div>
+      </section>
+
+      <section id="tab-subscriptions" class="tab-panel">
+        <div class="page-header"><div><h1>规则订阅</h1><p class="page-desc">订阅 JSON 配置或规则数组。新规则追加到列表末尾，手动修改的规则转为本地规则。</p></div></div>
+        <form class="panel-card stack-form" id="feedForm">
+          <div class="card-title" id="feedTitle">添加订阅</div>
+          <div class="feed-fields">
+            <div><label for="feedName" class="field-label">名称</label><input class="input" id="feedName" maxlength="64" placeholder="常用网站" required /></div>
+            <div><label for="feedUrl" class="field-label">JSON 地址</label><input class="input mono" type="url" id="feedUrl" required placeholder="https://example.com/rules.json" /></div>
+          </div>
+          <div class="grid-2">
+            <div><label for="feedGroup" class="field-label">导入分组</label><select class="select" id="feedGroup"></select></div>
+            <div><label for="feedInterval" class="field-label">检查频率</label>
+              <select class="select" id="feedInterval"><option value="0">手动</option><option value="1">每小时</option><option value="24" selected>每天</option><option value="168">每周</option></select>
+            </div>
+          </div>
+          <div class="strategy-bar">
+            <label><input type="checkbox" id="feedAuto" /> 定时检查后自动应用无警告的更新</label>
+            <div class="toolbar-right">
+              <button type="button" class="btn hidden" id="cancelFeed">取消编辑</button>
+              <button type="submit" class="btn btn-primary" id="saveFeed">保存并检查</button>
+            </div>
+          </div>
+          <div class="form-error hidden" id="feedError" role="alert"></div>
+        </form>
+        <div id="feedList" class="panel-card record-list"></div>
+      </section>
+
+      <section id="tab-history" class="tab-panel">
+        <div class="page-header">
+          <div><h1>操作历史</h1><p class="page-desc">本机最多保留 50 条记录，共 4 MB。节点变更可能包含旧账号和密码，可随时清空。</p></div>
+          <button id="clearHistory" class="btn btn-danger">清空历史</button>
+        </div>
+        <div id="historyList" class="panel-card record-list"></div>
       </section>
 
       <!-- TAB 2: PROXIES -->
@@ -379,6 +471,16 @@
           </div>
           <div class="setting-row">
             <div>
+              <div class="setting-title">点击“全部加代理”后自动刷新页面</div>
+              <div class="setting-desc">在弹窗将本页未走代理的其他域名一次性加入代理规则后，自动重新加载该标签页。</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="optAutoReloadBatchProxy" />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <div>
               <div class="setting-title">启用网页右键快捷菜单</div>
               <div class="setting-desc">在任意网页右键菜单中显示“将当前网站设为走代理 / 直连”快捷项。</div>
             </div>
@@ -391,7 +493,7 @@
 
         <div class="panel-card">
           <div class="card-title" style="margin-bottom: 10px;">配置导入与导出</div>
-          <p class="card-sub" style="margin-bottom: 12px;">导出文件包含所有代理服务器、分流规则、白名单与偏好设置（注意：如配置了代理认证密码也会一并导出，请妥善保管）。</p>
+          <p class="card-sub" style="margin-bottom: 12px;">完整配置包含代理节点、认证密码、规则、分组、订阅地址、白名单与偏好设置。分享规则请使用分组页的「导出 JSON」。</p>
           <div class="form-actions" style="justify-content: flex-start;">
             <button id="btnExportConfig" class="btn btn-primary">
               <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -425,6 +527,19 @@
       </section>
     </main>
   </div>
+
+  <dialog id="feedPreview" class="modal" aria-labelledby="previewTitle">
+    <div class="modal-header"><div id="previewTitle" class="card-title">订阅更新预览</div></div>
+    <div class="modal-body">
+      <div id="feedSummary"></div>
+      <textarea id="feedChanges" class="textarea mono" rows="10" readonly aria-label="订阅差异"></textarea>
+      <div id="previewError" class="form-error" role="alert"></div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn" id="closeFeedPreview">关闭</button>
+      <button class="btn btn-primary" id="applyFeed">确认更新</button>
+    </div>
+  </dialog>
 
   <dialog id="deleteProxyDialog" class="modal">
     <form method="dialog">
@@ -479,7 +594,12 @@
           </div>
         </div>
         <textarea id="batchTextarea" class="textarea mono" rows="9" placeholder="github.com&#10;*.openai.com&#10;||wikipedia.org&#10;@@||cn.bing.com"></textarea>
+        <div class="import-groups">
+          <label class="hidden" id="sourceGroupLabel">选择文件中的分组<select class="select" id="sourceGroup"></select></label>
+          <label>导入到<select class="select" id="batchGroup"></select></label>
+        </div>
         <div id="batchPreviewInfo" class="card-sub" style="margin-top: 8px;">等待输入规则…</div>
+        <div id="batchAudit" class="issue-text"></div>
         <div id="batchConflictWrap" class="hidden">
           <label class="field-label" for="batchResolution">冲突处理</label>
           <select id="batchResolution" class="select">

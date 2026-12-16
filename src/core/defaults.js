@@ -69,9 +69,13 @@ export function createDefaultState() {
       },
     ],
     rules: [],
+    groups: [],
+    pausedGroups: [],
+    subscriptions: [],
     bypassList: [...DEFAULT_BYPASS_LIST],
     settings: {
       autoReloadOnToggle: false,
+      autoReloadOnBatchProxy: false,
       enableContextMenu: true,
     },
   };
@@ -115,8 +119,37 @@ export function sanitizeRule(raw) {
     proxyId: typeof raw.proxyId === 'string' && raw.proxyId.trim() ? raw.proxyId.trim() : null,
     enabled: raw.enabled !== false,
     note: String(raw.note ?? '').trim(),
+    group: typeof raw.group === 'string' ? raw.group.trim() : '',
+    subscriptionId: raw.subscriptionId || null,
     createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now(),
   };
+}
+
+export function isGroupName(name) {
+  return typeof name === 'string' && name.length > 0 && name.length <= 64 && name === name.trim();
+}
+
+export function validFeedUrl(value) {
+  if (typeof value !== 'string' || !URL.canParse(value)) return false;
+  const url = new URL(value);
+  return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password;
+}
+
+// Keep each member's own switch intact while its group is paused. Preserve
+// the original indices for the tester, priority controls and path observations.
+const groupedRules = new WeakMap();
+
+export function routingRules(state) {
+  const rules = state.rules || [];
+  if (!state.pausedGroups?.length) return rules;
+  let cached = groupedRules.get(rules);
+  if (cached?.paused !== state.pausedGroups) {
+    const paused = new Set(state.pausedGroups);
+    const effective = rules.map(rule => paused.has(rule.group) ? { ...rule, enabled: false } : rule);
+    cached = { paused: state.pausedGroups, effective };
+    groupedRules.set(rules, cached);
+  }
+  return cached.effective;
 }
 
 export function normalizeState(raw) {
@@ -140,6 +173,24 @@ export function normalizeState(raw) {
     ? raw.activeProxyId
     : (proxies[0]?.id ?? null);
 
+  const groups = new Set(Array.isArray(raw.groups) ? raw.groups.filter(isGroupName) : []);
+  const pausedGroups = Array.isArray(raw.pausedGroups) ? raw.pausedGroups.filter(group => groups.has(group)) : [];
+  const subscriptions = (Array.isArray(raw.subscriptions) ? raw.subscriptions : [])
+    .filter(item => item?.id && isGroupName(item.name) && validFeedUrl(item.url))
+    .map(item => ({
+      id: item.id,
+      name: item.name,
+      url: item.url.trim(),
+      group: groups.has(item.group) ? item.group : '',
+      interval: [1, 24, 168].includes(item.interval) ? item.interval : 0,
+      autoApply: item.autoApply === true,
+      enabled: item.enabled !== false,
+      excluded: Array.isArray(item.excluded) ? [...new Set(item.excluded)] : [],
+      updatedAt: Number(item.updatedAt) || 0,
+      check: item.check || null,
+    }));
+  const subscriptionIds = new Set(subscriptions.map(item => item.id));
+
   const rules = Array.isArray(raw.rules)
     ? raw.rules
         .map(sanitizeRule)
@@ -147,6 +198,8 @@ export function normalizeState(raw) {
         .map((r) => ({
           ...r,
           proxyId: r.proxyId && proxyIds.has(r.proxyId) ? r.proxyId : null,
+          group: groups.has(r.group) ? r.group : '',
+          subscriptionId: subscriptionIds.has(r.subscriptionId) ? r.subscriptionId : null,
         }))
     : [];
 
@@ -157,6 +210,7 @@ export function normalizeState(raw) {
 
   const settings = {
     autoReloadOnToggle: Boolean(raw.settings?.autoReloadOnToggle),
+    autoReloadOnBatchProxy: Boolean(raw.settings?.autoReloadOnBatchProxy),
     enableContextMenu: raw.settings?.enableContextMenu !== false,
   };
 
@@ -167,6 +221,9 @@ export function normalizeState(raw) {
     activeProxyId,
     proxies,
     rules,
+    groups: [...groups],
+    pausedGroups: [...new Set(pausedGroups)],
+    subscriptions,
     bypassList,
     settings,
   };

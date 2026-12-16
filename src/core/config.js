@@ -1,4 +1,4 @@
-import { MODES, RULE_ACTIONS, RULE_TYPES, SCHEMA_VERSION, normalizeState } from './defaults.js';
+import { MODES, RULE_ACTIONS, RULE_TYPES, SCHEMA_VERSION, isGroupName, normalizeState, routingRules, validFeedUrl } from './defaults.js';
 import { normalizePattern, validateProxy, validateRule } from './domain.js';
 import { normalizeBypass } from './hosts.js';
 
@@ -32,10 +32,29 @@ export function parseConfig(raw, existingBypass = []) {
   requireValid(Object.values(RULE_ACTIONS).includes(raw.autoDefaultAction), '无效的默认策略');
   requireValid(Array.isArray(raw.proxies) && Array.isArray(raw.rules), '配置缺少代理节点或规则列表');
   requireValid(typeof raw.settings?.enableContextMenu === 'boolean' &&
-    typeof raw.settings?.autoReloadOnToggle === 'boolean', '偏好设置格式错误');
+    typeof raw.settings?.autoReloadOnToggle === 'boolean' &&
+    (raw.settings?.autoReloadOnBatchProxy === undefined ||
+      typeof raw.settings?.autoReloadOnBatchProxy === 'boolean'), '偏好设置格式错误');
   validateBypass(raw.bypassList, existingBypass);
   const ids = validateIds(raw.proxies, '代理节点');
   validateIds(raw.rules, '规则');
+  const groups = raw.groups ?? [];
+  requireValid(Array.isArray(groups) && groups.every(isGroupName) && new Set(groups).size === groups.length,
+    '分组名重复或格式错误');
+  const groupNames = new Set(groups);
+  requireValid(raw.pausedGroups == null || (Array.isArray(raw.pausedGroups) &&
+    raw.pausedGroups.every(name => groupNames.has(name))), '已暂停的规则分组不存在');
+  const feeds = raw.subscriptions ?? [];
+  requireValid(Array.isArray(feeds), '订阅列表格式错误');
+  const subscriptionIds = validateIds(feeds, '订阅');
+  for (const feed of feeds) {
+    requireValid(isGroupName(feed.name) && validFeedUrl(feed.url), '请填写订阅名称和有效的 HTTP 或 HTTPS 地址');
+    requireValid(!feed.group || groupNames.has(feed.group), '订阅分组已删除，请重新选择');
+    requireValid([0, 1, 24, 168].includes(feed.interval) && typeof feed.enabled === 'boolean' &&
+      typeof feed.autoApply === 'boolean' && Array.isArray(feed.excluded) && feed.excluded.every(key => typeof key === 'string'),
+      '订阅设置格式错误');
+  }
+  requireValid(new Set(feeds.map(feed => new URL(feed.url).href)).size === feeds.length, '此订阅地址已存在');
   requireValid(ids.size ? ids.has(raw.activeProxyId) : raw.activeProxyId === null, '默认代理节点无效');
   for (const proxy of raw.proxies) {
     const check = validateProxy(proxy);
@@ -50,6 +69,8 @@ export function parseConfig(raw, existingBypass = []) {
     const check = validateRule({ ...rule, pattern: normalizePattern(rule.pattern, rule.type) });
     requireValid(check.valid, check.error);
     requireValid(rule.proxyId == null || ids.has(rule.proxyId), `规则 ${rule.pattern} 指定的代理不存在`);
+    requireValid(!rule.group || groupNames.has(rule.group), '规则分组已删除，请重新选择');
+    requireValid(!rule.subscriptionId || subscriptionIds.has(rule.subscriptionId), '规则引用的订阅不存在');
   }
   const state = normalizeState(raw);
   validateProxyDependencies(state);
@@ -60,7 +81,7 @@ export function validateProxyDependencies(state) {
   if (state.proxies.length) return;
   requireValid(state.mode !== MODES.GLOBAL, '全局代理需要至少一个代理节点');
   requireValid(state.autoDefaultAction !== RULE_ACTIONS.PROXY, '默认走代理需要至少一个节点，请先将默认策略改为直连');
-  requireValid(!state.rules.some(r => r.enabled && r.action === RULE_ACTIONS.PROXY),
+  requireValid(!routingRules(state).some(r => r.enabled && r.action === RULE_ACTIONS.PROXY),
     '启用中的代理规则需要至少一个节点，请先停用或修改这些规则');
 }
 
@@ -68,7 +89,7 @@ export function validateProxyDependencies(state) {
 export function editChange(type, original, draft) {
   const isRule = type === 'EDIT_RULE';
   const groups = isRule
-    ? [['type', 'pattern'], ['action', 'proxyId'], ['note'], ['enabled']]
+    ? [['type', 'pattern'], ['action', 'proxyId'], ['note'], ['enabled'], ['group']]
     : [['scheme', 'host', 'port', 'username', 'password'], ['name'], ['color']];
   const item = { id: original.id };
   const expected = {};
@@ -135,24 +156,35 @@ export function parseRuleImport(raw) {
     requireValid(typeof item?.pattern === 'string' &&
       (item.enabled === undefined || typeof item.enabled === 'boolean') &&
       (item.note == null || typeof item.note === 'string') &&
+      (item.group == null || item.group === '' || isGroupName(item.group)) &&
       (item.proxyId == null || typeof item.proxyId === 'string'), `${label}字段格式错误`);
     const { type = RULE_TYPES.DOMAIN, action = RULE_ACTIONS.PROXY, enabled = true } = item;
     const pattern = normalizePattern(item.pattern, type);
     const check = validateRule({ type, pattern, action });
     requireValid(check.valid, `${label}：${check.error}`);
+    const group = item.group ?? commonGroup(item.note);
     return {
-      type, pattern, action, enabled,
+      type, pattern, action, enabled, ...(group || item.group === '' ? { group } : {}),
       proxyId: action === RULE_ACTIONS.PROXY ? item.proxyId?.trim() || null : null,
       note: item.note?.trim() ?? '',
     };
   });
 }
 
+export function commonGroup(note) {
+  const name = note?.match(/^常用网站 · (.+)$/)?.[1];
+  if (name?.startsWith('Discord ')) return 'Discord';
+  return isGroupName(name) ? name : '';
+}
+
+export function ruleKey(rule) {
+  return `${rule.type}|${rule.pattern}`;
+}
+
 export function planImport(existing, incoming) {
-  const key = rule => `${rule.type}|${rule.pattern}`;
   const byTarget = new Map();
   for (const rule of existing) {
-    const target = key(rule);
+    const target = ruleKey(rule);
     if (!byTarget.has(target) || !byTarget.get(target).enabled) byTarget.set(target, rule);
   }
   const seen = new Set();
@@ -163,7 +195,7 @@ export function planImport(existing, incoming) {
   let actionConflicts = 0;
   let proxyConflicts = 0;
   for (const rule of incoming) {
-    const target = key(rule);
+    const target = ruleKey(rule);
     // parseBatchLines puts @@ exceptions first.
     if (seen.has(target)) continue;
     seen.add(target);
@@ -200,7 +232,8 @@ function importRules(state, change) {
   }
   if (change.type === 'IMPORT_JSON_RULES') {
     const existing = state.rules.map(rule => replacements.get(rule) ?? rule);
-    return { ...state, rules: [...existing, ...plan.insert] };
+    const groups = [...new Set([...state.groups, ...plan.insert.map(rule => rule.group).filter(Boolean)])];
+    return { ...state, groups, rules: [...existing, ...plan.insert] };
   }
   if (!replace) return { ...state, rules: [...plan.insert, ...state.rules] };
   const incoming = new Map(plan.insert.map(rule => [rule, rule]));
@@ -219,6 +252,84 @@ export function changeConfig(state, change) {
       return { ...state, autoDefaultAction: change.action };
     case 'SET_ACTIVE_PROXY':
       return { ...state, activeProxyId: change.id };
+    case 'CREATE_GROUP': {
+      requireValid(isGroupName(change.name), '请输入 1 至 64 字的分组名');
+      requireValid(!state.groups.includes(change.name), '分组名已存在');
+      return { ...state, groups: [...state.groups, change.name] };
+    }
+    case 'SET_GROUP_PAUSED': {
+      requireValid(state.groups.includes(change.group), '分组已变更，请刷新');
+      const paused = new Set(state.pausedGroups);
+      if (change.paused) paused.add(change.group);
+      else paused.delete(change.group);
+      return { ...state, pausedGroups: [...paused] };
+    }
+    case 'RENAME_GROUP':
+    case 'DELETE_GROUP': {
+      const { group } = change;
+      const name = change.type === 'DELETE_GROUP' ? '' : change.name;
+      requireValid(state.groups.includes(group), '分组已变更，请刷新');
+      if (change.type === 'RENAME_GROUP') {
+        requireValid(isGroupName(name) && !state.groups.includes(name), '请输入 1 至 64 字且未使用的分组名');
+      }
+      const rename = item => item.group === group ? { ...item, group: name } : item;
+      return {
+        ...state, groups: state.groups.map(value => value === group ? name : value).filter(Boolean),
+        pausedGroups: state.pausedGroups.map(value => value === group ? name : value).filter(Boolean),
+        rules: rules.map(rename), subscriptions: state.subscriptions.map(rename),
+      };
+    }
+    case 'BULK_RULES': {
+      const ids = new Set(change.ids);
+      const selected = rules.filter(rule => ids.has(rule.id));
+      requireValid(selected.length && selected.length === ids.size &&
+        JSON.stringify(selected) === JSON.stringify(change.expected), '所选规则已变化，请重新核对');
+      const patch = {};
+      if (typeof change.enabled === 'boolean') patch.enabled = change.enabled;
+      if (typeof change.group === 'string') patch.group = change.group;
+      if (change.action) {
+        patch.action = change.action;
+        patch.proxyId = change.action === 'proxy' ? change.proxyId || null : null;
+      }
+      return { ...state, rules: rules.map(rule => ids.has(rule.id) ? { ...rule, ...patch } : rule) };
+    }
+    case 'CLASSIFY_COMMON': {
+      const grouped = rules.map(rule => rule.group ? rule : { ...rule, group: commonGroup(rule.note) });
+      const groups = [...new Set([...state.groups, ...grouped.map(rule => rule.group).filter(Boolean)])];
+      return { ...state, groups, rules: grouped };
+    }
+    case 'SAVE_SUBSCRIPTION': {
+      const feed = change.feed;
+      const current = state.subscriptions.find(item => item.id === feed.id);
+      requireValid(JSON.stringify(current ?? null) === JSON.stringify(change.original), '订阅已变更，请重新编辑');
+      const updated = {
+        ...feed, excluded: current?.excluded || [], updatedAt: current?.updatedAt || 0,
+        check: current?.url === feed.url ? current.check : null,
+      };
+      const subscriptions = current ? state.subscriptions.map(item => item === current ? updated : item)
+        : [...state.subscriptions, updated];
+      const moved = current && current.group !== feed.group
+        ? rules.map(rule => rule.subscriptionId === feed.id ? { ...rule, group: feed.group } : rule) : rules;
+      return { ...state, subscriptions, rules: moved };
+    }
+    case 'RESET_EXCLUSIONS':
+      return { ...state, subscriptions: state.subscriptions.map(feed => feed.id === change.id
+        ? { ...feed, excluded: [] } : feed) };
+    case 'DELETE_SUBSCRIPTION': {
+      const current = state.subscriptions.find(item => item.id === change.id);
+      requireValid(current, '订阅已删除');
+      if (change.original) requireValid(JSON.stringify(current) === JSON.stringify(change.original),
+        '订阅已变化，请重新核对');
+      if (change.removeRules) {
+        const matching = rules.filter(rule => rule.subscriptionId === change.id).map(rule => rule.id);
+        requireValid(JSON.stringify(matching) === JSON.stringify(change.ruleIds), '订阅规则已变化，请重新核对');
+      }
+      return {
+        ...state, subscriptions: state.subscriptions.filter(item => item.id !== change.id),
+        rules: change.removeRules ? rules.filter(rule => rule.subscriptionId !== change.id)
+          : rules.map(rule => rule.subscriptionId === change.id ? { ...rule, subscriptionId: null } : rule),
+      };
+    }
     case 'SET_PREFERENCES':
       requireValid(Object.entries(change.settings).every(([key, value]) =>
         Object.hasOwn(state.settings, key) && typeof value === 'boolean'), '偏好设置格式错误');
@@ -240,10 +351,19 @@ export function changeConfig(state, change) {
       return { ...state, rules: [] };
     case 'MOVE_RULE': {
       const index = rules.findIndex(r => r.id === change.id);
-      const target = index + change.delta;
-      if (index < 0 || target < 0 || target >= rules.length) return state;
+      const targetId = change.targetId;
+      if (targetId === change.id) return state;
       const reordered = [...rules];
-      reordered.splice(target, 0, ...reordered.splice(index, 1));
+      requireValid(index >= 0, '规则已变更，请重新定位');
+      const [moved] = reordered.splice(index, 1);
+      let position = index + change.delta;
+      if (targetId) {
+        position = reordered.findIndex(rule => rule.id === targetId);
+        requireValid(position >= 0, '规则已变更，请重新定位');
+        if (change.after) position++;
+      }
+      if (!Number.isInteger(position) || position < 0 || position > reordered.length) return state;
+      reordered.splice(position, 0, moved);
       return { ...state, rules: reordered };
     }
     case 'EDIT_PROXY':

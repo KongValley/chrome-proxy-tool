@@ -528,6 +528,7 @@
   ],
   "settings": {
     "autoReloadOnToggle": false,
+    "autoReloadOnBatchProxy": false,
     "enableContextMenu": true
   }
 }

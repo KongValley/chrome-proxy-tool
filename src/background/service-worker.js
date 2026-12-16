@@ -1,6 +1,8 @@
-import { MODES, RULE_ACTIONS, RULE_TYPES } from '../core/defaults.js';
+import { MODES, RULE_ACTIONS, RULE_TYPES, normalizeState, routingRules } from '../core/defaults.js';
 import { parseUrlInfo } from '../core/domain.js';
 import { changeConfig, parseConfig, validateProxyDependencies } from '../core/config.js';
+import { historyEntry, undoEntry } from '../core/history.js';
+import { downloadRules, parseFeed, planSubscription, preserveLocalEdits } from '../core/subscriptions.js';
 import { canonicalHost, parseBypass } from '../core/hosts.js';
 import { evaluateUrl, implicitBypass, isWindows, removeSiteRule, upsertSiteRule } from '../core/matcher.js';
 import { buildChromeProxyConfig, generatePacScript } from '../core/pac.js';
@@ -9,8 +11,11 @@ import {
   appendError,
   clearErrors,
   loadErrors,
+  HISTORY_KEY,
+  loadHistory,
   loadState,
   saveState,
+  saveWithHistory,
 } from '../core/storage.js';
 
 const MENU_ROOT = 'proxypilot_root';
@@ -66,7 +71,7 @@ async function validateRouting(state) {
     used.add(state.activeProxyId);
   }
   if (state.mode === MODES.AUTO) {
-    for (const rule of state.rules) {
+    for (const rule of routingRules(state)) {
       if (rule.enabled && rule.action === RULE_ACTIONS.PROXY) used.add(rule.proxyId || state.activeProxyId);
     }
   }
@@ -143,12 +148,18 @@ async function restoreProxy(previous) {
   }
 }
 
-async function commitState(next, { initialize = false, preferencesOnly = false } = {}) {
+async function commitState(next, { initialize = false, preferencesOnly = false, change, history } = {}) {
   const prior = cachedState;
+  let entry;
+  if (change) {
+    entry = historyEntry(prior, next, change);
+    if (entry) history = [entry, ...await loadHistory()];
+  }
   const previous = await getProxyControlStatus();
   const config = preferencesOnly && cachedConfig ? cachedConfig : buildChromeProxyConfig(next);
   let control = previous;
   let applied = false;
+  let storedHistory;
   try {
     if (!preferencesOnly) await validateRouting(next);
     if (!preferencesOnly && !isEffective(config, previous)) {
@@ -157,7 +168,8 @@ async function commitState(next, { initialize = false, preferencesOnly = false }
       control = await getProxyControlStatus();
       if (!isEffective(config, control)) throw new Error(control.error || 'Chrome 未应用所选代理配置');
     }
-    if (!initialize) await saveState(next);
+    if (history) storedHistory = await saveWithHistory(next, history);
+    else if (!initialize) await saveState(next);
     if (!preferencesOnly) routingError = '';
     cachedState = next;
     cachedConfig = config;
@@ -180,8 +192,10 @@ async function commitState(next, { initialize = false, preferencesOnly = false }
   if (initialize || prior?.mode !== next.mode || prior?.settings.enableContextMenu !== next.settings.enableContextMenu) {
     await syncContextMenus(next);
   }
+  if (!initialize && next.subscriptions !== prior?.subscriptions) await syncAlarm(next).catch(console.error);
   control.effective = stateIsEffective(next, control);
-  return { ok: true, state: next, proxyControl: control };
+  const historyFull = Boolean(entry && !storedHistory?.[0]?.patch);
+  return { ok: true, state: next, proxyControl: control, undoId: historyFull ? null : entry?.id, historyFull };
 }
 
 async function updateBadgeForTab(tabId, url, state) {
@@ -303,6 +317,7 @@ function syncContextMenus(state) {
 
 async function initializeExtension() {
   const state = await getState();
+  await syncAlarm(state).catch(console.error);
   const unknown = state.bypassList.filter(entry => !parseBypass(entry));
   if (unknown.length) {
     await appendError({ error: '已保留未识别的旧白名单条目，请核对', details: unknown.join('、') });
@@ -313,6 +328,98 @@ async function initializeExtension() {
 chrome.runtime.onInstalled.addListener(() => enqueue(initializeExtension).catch(console.error));
 chrome.runtime.onStartup.addListener(() => enqueue(initializeExtension).catch(console.error));
 const getPageRequests = observePageRequests(getState);
+
+const FEED_ALARM = 'proxypilot:subscriptions';
+const inFlight = new Set();
+
+async function syncAlarm(state) {
+  if (!chrome.alarms) return;
+  const active = state.subscriptions.some(item => item.enabled && item.interval);
+  const alarm = await chrome.alarms.get(FEED_ALARM);
+  if (active && !alarm) await chrome.alarms.create(FEED_ALARM, { delayInMinutes: 1, periodInMinutes: 15 });
+  if (!active && alarm) await chrome.alarms.clear(FEED_ALARM);
+}
+
+function activeFeed(state, id) {
+  const feed = state.subscriptions.find(item => item.id === id);
+  if (!feed?.enabled) throw new Error('订阅已暂停或已删除');
+  return feed;
+}
+
+async function feedVersion(state, feed, items) {
+  // Chrome may reorder keys in persisted status objects on worker restart.
+  // Bind the confirmation to both the previewed rules and current routing inputs.
+  const content = JSON.stringify([
+    state.rules, state.pausedGroups, state.bypassList, state.activeProxyId, state.proxies,
+    { ...feed, check: feed.check?.time }, items,
+  ]);
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content));
+  return Array.from(new Uint8Array(digest)).join('.');
+}
+
+function withFeed(state, feed) {
+  return { ...state, subscriptions: state.subscriptions.map(item => item.id === feed.id ? feed : item) };
+}
+
+async function applySubscription(state, feed, plan) {
+  const now = Date.now();
+  const updated = { ...feed, updatedAt: now, check: { time: now, pending: false, counts: plan.counts } };
+  const next = { ...withFeed(state, updated), rules: plan.rules };
+  return commitState(parseConfig(next, state.bypassList), { change: { title: `更新订阅 · ${feed.name}` } });
+}
+
+async function checkSubscription(id, scheduled = false) {
+  if (inFlight.has(id)) throw new Error('正在检查该订阅');
+  inFlight.add(id);
+  let original;
+  try {
+    await writes;
+    original = activeFeed(await getState(), id);
+    if (scheduled && !dueForCheck(original)) return;
+    // Keep the network wait outside the write queue. A proxy authentication
+    // event for this download can itself need the queue.
+    const items = await downloadRules(original.url);
+    return await enqueue(async () => {
+      const state = await getState();
+      const feed = activeFeed(state, id);
+      if (JSON.stringify(feed) !== JSON.stringify(original)) throw new Error('订阅已修改，请重新检查');
+      const plan = planSubscription(state, feed, items);
+      if (scheduled && feed.autoApply && plan.changed && !plan.counts.warnings) {
+        return applySubscription(state, feed, plan);
+      }
+      const check = { time: Date.now(), pending: plan.changed, counts: plan.counts };
+      const checked = { ...feed, check };
+      const next = withFeed(state, checked);
+      await commitState(next, { preferencesOnly: true });
+      return { ok: true, items, preview: plan.preview, check, version: await feedVersion(next, checked, items) };
+    });
+  } catch (error) {
+    const reason = error.name === 'TimeoutError' ? '订阅下载超时' : error.message;
+    if (original) await enqueue(async () => {
+      const state = await getState();
+      const current = state.subscriptions.find(item => item.id === id);
+      if (JSON.stringify(current) !== JSON.stringify(original)) return;
+      const updated = { ...current, check: { time: Date.now(), error: reason } };
+      await commitState(withFeed(state, updated), { preferencesOnly: true });
+    });
+    throw new Error(reason);
+  } finally {
+    inFlight.delete(id);
+  }
+}
+
+function dueForCheck(feed) {
+  return feed.enabled && feed.interval && Date.now() - (feed.check?.time || 0) >= feed.interval * 3600000;
+}
+
+chrome.alarms?.onAlarm.addListener(async alarm => {
+  if (alarm.name !== FEED_ALARM) return;
+  const state = await getState();
+  for (const feed of state.subscriptions) {
+    if (!dueForCheck(feed) || inFlight.has(feed.id)) continue;
+    await checkSubscription(feed.id, true).catch(error => console.warn(error.message));
+  }
+});
 
 chrome.proxy.settings.onChange?.addListener(async () => {
   await writes;
@@ -421,6 +528,10 @@ async function quickResourceBatch(message) {
       action: RULE_ACTIONS.PROXY,
       proxyId: message.proxyId || null,
     });
+    if (outcome.paused) {
+      skipped.push({ host, reason: `分组“${outcome.paused}”已暂停` });
+      continue;
+    }
     if (outcome.conflict) {
       skipped.push({ host, reason: `直连白名单 ${outcome.conflict}` });
       continue;
@@ -446,9 +557,11 @@ async function quickResourceBatch(message) {
     proxyControl.effective = stateIsEffective(state, proxyControl);
     return { ok: true, state, proxyControl, changed: false, switchedMode: false, evaluation, added: 0, skipped };
   }
-  const saved = await commitState(next);
+  const saved = await commitState(normalizeState(preserveLocalEdits(state, next)), {
+    change: { title: `批量添加代理 · ${pageHost}` },
+  });
   let reloadError = '';
-  if (saved.state.settings.autoReloadOnToggle && typeof message.tabId === 'number') {
+  if (saved.state.settings.autoReloadOnBatchProxy && typeof message.tabId === 'number') {
     try {
       await chrome.tabs.reload(message.tabId);
     } catch (error) {
@@ -486,6 +599,7 @@ async function quickSiteAction(message) {
   const result = operation === 'remove'
     ? removeSiteRule(state, targetHost, matchType)
     : upsertSiteRule(state, { targetHost, matchType, action, proxyId: message.proxyId });
+  if (result.paused) throw new Error(`请先恢复分组“${result.paused}”`);
   if (result.conflict) throw new Error(`请先调整直连白名单中的 ${result.conflict}`);
   if (operation !== 'remove') {
     for (const url of targetUrls) {
@@ -501,7 +615,10 @@ async function quickSiteAction(message) {
     proxyControl.effective = stateIsEffective(state, proxyControl);
     return { ok: true, state, proxyControl, changed: false, evaluation };
   }
-  const saved = await commitState(result.state);
+  const verb = operation === 'remove' ? '移除规则' : action === 'proxy' ? '设为代理' : '设为直连';
+  const saved = await commitState(normalizeState(preserveLocalEdits(state, result.state)), {
+    change: { title: `${verb} · ${targetHost}` },
+  });
   let reloadError = '';
   if (saved.state.settings.autoReloadOnToggle && typeof tabId === 'number') {
     try {
@@ -568,14 +685,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         proxyControl.effective = stateIsEffective(state, proxyControl);
         if (routingError) proxyControl.error = routingError;
         const pageRequests = message.includeRequests ? await getPageRequests(activeTab) : undefined;
-        sendResponse({ ok: true, state, proxyControl, errors, activeTab, evaluation, pageRequests });
+        const history = message.includeHistory ? (await loadHistory()).map(({ id, title, detail, timestamp, patch, oversized }) =>
+          ({ id, title, detail, timestamp, oversized, undone: !patch && !oversized })) : undefined;
+        sendResponse({ ok: true, state, proxyControl, errors, activeTab, evaluation, pageRequests, history });
         return;
       }
 
       case 'SAVE_STATE': {
         sendResponse(await enqueue(async () => {
           await getState();
-          return commitState(parseConfig(message.state));
+          return commitState(parseConfig(message.state), { change: { type: message.reset ? 'RESET' : 'SAVE_STATE' } });
         }));
         return;
       }
@@ -583,9 +702,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       case 'CHANGE_CONFIG': {
         sendResponse(await enqueue(async () => {
           const state = await getState();
-          const next = changeConfig(state, message.change);
+          const change = message.change;
+          let next = changeConfig(state, change);
+          if (change.type !== 'DELETE_SUBSCRIPTION') next = preserveLocalEdits(state, next);
           const preferencesOnly = message.change.type === 'SET_PREFERENCES';
-          const saved = await commitState(preferencesOnly ? next : parseConfig(next, state.bypassList), { preferencesOnly });
+          const saved = await commitState(preferencesOnly ? next : parseConfig(next, state.bypassList), { preferencesOnly, change });
           return { ...saved, added: next.rules.length - state.rules.length };
         }));
         return;
@@ -593,6 +714,42 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
       case 'QUICK_SITE_ACTION': {
         sendResponse(await enqueue(() => quickSiteAction(message)));
+        return;
+      }
+
+      case 'UNDO': {
+        sendResponse(await enqueue(async () => {
+          const state = await getState();
+          const history = await loadHistory();
+          const entry = history.find(item => item.id === message.id);
+          const next = undoEntry(state, entry);
+          const preferencesOnly = Object.keys(entry.patch).every(key => key === 'settings');
+          delete entry.patch;
+          return commitState(preferencesOnly ? next : parseConfig(next, next.bypassList), { preferencesOnly, history });
+        }));
+        return;
+      }
+
+      case 'CLEAR_HISTORY': {
+        await enqueue(() => chrome.storage.local.set({ [HISTORY_KEY]: [] }));
+        sendResponse({ ok: true });
+        return;
+      }
+
+      case 'CHECK_SUBSCRIPTION': {
+        sendResponse(await checkSubscription(message.id));
+        return;
+      }
+
+      case 'APPLY_SUBSCRIPTION': {
+        sendResponse(await enqueue(async () => {
+          const state = await getState();
+          const feed = activeFeed(state, message.id);
+          const items = parseFeed(message.items);
+          if (message.version !== await feedVersion(state, feed, items)) throw new Error('规则或订阅已变化，请重新检查更新');
+          const plan = planSubscription(state, feed, items);
+          return applySubscription(state, feed, plan);
+        }));
         return;
       }
 

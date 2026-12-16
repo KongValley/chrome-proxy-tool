@@ -1,5 +1,6 @@
 import { parseUrlInfo } from '../core/domain.js';
 import { canonicalHost } from '../core/hosts.js';
+import { routingRules } from '../core/defaults.js';
 import { observePath, pathRuleVersion } from '../core/matcher.js';
 
 const MAX_ORIGINS = 256;
@@ -8,7 +9,7 @@ const MAX_FRAMES = 256;
 const MAX_MATCHES = 32;
 const PREFIX = 'pageRequests:';
 
-// Session records contain only origins, resource types and rule positions. Reserve
+// Session records contain origins, resource types, status counts and rule positions. Reserve
 // space for Chrome's object overhead and the extension's other session data.
 const CACHE_BUDGET = 2 * 1024 * 1024;
 
@@ -16,6 +17,7 @@ export function observePageRequests(getState) {
   const session = chrome.storage.session;
   const budget = Math.min(CACHE_BUDGET, (session.QUOTA_BYTES ?? 10485760) / 4);
   const pages = new Map();
+  const responseErrors = new Map();
   const dirty = new Set();
   const removed = new Set();
   let timer;
@@ -143,7 +145,8 @@ export function observePageRequests(getState) {
     }
   }
 
-  async function record({ tabId, frameId, documentId, parentFrameId, parentDocumentId, type, url }) {
+  async function record(details, finished = false) {
+    const { tabId, frameId, documentId, parentFrameId, parentDocumentId, type, url, statusCode, error } = details;
     // A sub-frame navigation belongs to the parent, before the child has an ID.
     const sourceFrame = type === 'sub_frame' ? parentFrameId : frameId;
     const sourceDocument = type === 'sub_frame' ? parentDocumentId : documentId;
@@ -156,8 +159,11 @@ export function observePageRequests(getState) {
     if (!page) return;
     const { origin, hostname, protocol } = new URL(url);
     const host = canonicalHost(hostname);
-    if (!host || host === page.host || /[*,]|^\./.test(hostname)) return;
-    let entry = page.origins[origin];
+    if (!host || /[*,]|^\./.test(hostname)) return;
+    const sameHost = host === page.host;
+    if (sameHost && !finished) return;
+    if (sameHost) page.local ??= { types: [] };
+    let entry = sameHost ? page.local : page.origins[origin];
     if (!entry) {
       if (Object.keys(page.origins).length >= MAX_ORIGINS) {
         if (!page.truncated) {
@@ -169,12 +175,21 @@ export function observePageRequests(getState) {
       entry = page.origins[origin] = { types: [] };
     }
     let changed = false;
+    if (finished) {
+      entry.finished = (entry.finished || 0) + 1;
+      if (error || statusCode >= 400) {
+        entry.failed = (entry.failed || 0) + 1;
+        entry.lastError = error ? error.replace(/^net::/, '') : `HTTP ${statusCode}`;
+        entry.failureTime = details.timeStamp || Date.now();
+      }
+      changed = true;
+    }
     if (!entry.types.includes(type)) {
       entry.types.push(type);
       changed = true;
     }
-    if (protocol === 'http:' || protocol === 'ws:') {
-      const { rules } = await getState();
+    if (!sameHost && (protocol === 'http:' || protocol === 'ws:')) {
+      const rules = routingRules(await getState());
       const version = pathRuleVersion(rules);
       if (entry.version === undefined) {
         entry.version = version;
@@ -194,14 +209,57 @@ export function observePageRequests(getState) {
     }
   }
 
+  const filter = { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] };
+  // Top-level webRequest events often finish before the document is committed
+  // and have no documentId. Bind HTTP status at commit, not to the old page.
+  chrome.webRequest.onHeadersReceived?.addListener(({ tabId, url, requestId, statusCode }) => {
+    if (tabId < 0) return;
+    if (statusCode < 400) {
+      responseErrors.delete(tabId);
+      return;
+    }
+    responseErrors.set(tabId, { requestId, statusCode, origin: new URL(url).origin });
+  }, { ...filter, types: ['main_frame'] });
   chrome.webNavigation.onCommitted.addListener(details => {
-    enqueue(() => commit(details));
+    const failure = details.frameId === 0 && responseErrors.get(details.tabId);
+    if (failure) responseErrors.delete(details.tabId);
+    enqueue(() => {
+      commit(details);
+      if (failure && new URL(details.url).origin === failure.origin) {
+        return record({ ...details, type: 'main_frame', statusCode: failure.statusCode }, true);
+      }
+    });
   });
-  chrome.webRequest.onBeforeRequest.addListener(details => {
-    if (details.tabId < 0 || details.type === 'main_frame') return;
-    enqueue(() => record(details));
-  }, { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] });
+  chrome.webNavigation.onErrorOccurred?.addListener(details => {
+    if (details.frameId !== 0 || !details.documentId || details.error === 'net::ERR_ABORTED' ||
+        !parseUrlInfo(details.url).manageable) return;
+    const failure = responseErrors.get(details.tabId);
+    responseErrors.delete(details.tabId);
+    enqueue(() => {
+      commit(details);
+      if (failure && failure.origin === new URL(details.url).origin) {
+        return record({ ...details, type: 'main_frame', error: null, statusCode: failure.statusCode }, true);
+      }
+      return record({ ...details, type: 'main_frame' }, true);
+    });
+  });
+  function observe(details, finished) {
+    if (details.tabId < 0) return;
+    if (details.type === 'main_frame') {
+      const response = responseErrors.get(details.tabId);
+      if (!finished || (details.error === 'net::ERR_ABORTED' && response?.requestId === details.requestId)) {
+        responseErrors.delete(details.tabId);
+      }
+      return;
+    }
+    if (details.error === 'net::ERR_ABORTED') return;
+    enqueue(() => record(details, finished));
+  }
+  chrome.webRequest.onBeforeRequest.addListener(details => observe(details, false), filter);
+  chrome.webRequest.onCompleted?.addListener(details => observe(details, true), filter);
+  chrome.webRequest.onErrorOccurred?.addListener(details => observe(details, true), filter);
   chrome.tabs.onRemoved.addListener(tabId => {
+    responseErrors.delete(tabId);
     enqueue(() => {
       for (const page of pages.values()) {
         if (page.tabId === tabId) discard(page);

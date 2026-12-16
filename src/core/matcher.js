@@ -1,4 +1,4 @@
-import { MODES, RULE_ACTIONS, RULE_TYPES, generateId } from './defaults.js';
+import { MODES, RULE_ACTIONS, RULE_TYPES, generateId, routingRules } from './defaults.js';
 import { isIpv4, normalizePattern, pacUrl, parseUrlInfo, stripHostBrackets } from './domain.js';
 import { parseBypass } from './hosts.js';
 
@@ -297,7 +297,7 @@ export function evaluateUrl(state, url, observedPathMatch) {
   }
 
   // Auto Switch (rule-based) mode
-  const rules = state.rules || [];
+  const rules = routingRules(state);
   const position = firstRuleIndex(ruleIndex(rules), target, info.host, observedPathMatch);
   if (position === null) return { ...info, route: 'unknown', reason: 'path_rules_changed' };
   const rule = rules[position];
@@ -429,6 +429,10 @@ export function upsertSiteRule(state, { targetHost, matchType = RULE_TYPES.DOMAI
   );
 
   if (existingIdx !== -1) {
+    const group = rules[existingIdx].group;
+    if (group && state.pausedGroups?.includes(group)) {
+      return { state, changed: false, paused: group };
+    }
     const updated = {
       ...rules[existingIdx],
       action,

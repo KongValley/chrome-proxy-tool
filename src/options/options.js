@@ -6,17 +6,20 @@ import {
   RULE_TYPES,
   createDefaultState,
   generateId,
+  routingRules,
 } from '../core/defaults.js';
-import { deletionImpact, editChange, parseConfig, parseRuleImport, planImport, validateProxyDependencies } from '../core/config.js';
+import { changeConfig, deletionImpact, editChange, parseConfig, parseRuleImport, planImport, validateProxyDependencies } from '../core/config.js';
 import { parseBypass } from '../core/hosts.js';
-import { STORAGE_KEY } from '../core/storage.js';
+import { HISTORY_KEY, STORAGE_KEY } from '../core/storage.js';
+import { auditRules } from '../core/audit.js';
+import { button, groupOptions, setupManagement } from './management.js';
 import {
   normalizePattern,
   parseBatchLines,
   validateProxy,
   validateRule,
 } from '../core/domain.js';
-import { evaluateUrl } from '../core/matcher.js';
+import { evaluateUrl, matchesRule } from '../core/matcher.js';
 import { generatePacScript } from '../core/pac.js';
 
 const RULE_TYPE_LABELS = {
@@ -55,6 +58,12 @@ let activeTab = 'rules';
 let bypassOriginal = null;
 let refreshId = 0;
 let pendingChanges = 0;
+let operations = [];
+let audit = new Map();
+const ignored = new Map();
+const selected = new Set();
+let filteredRules = [];
+const ALL_GROUPS = ' ';
 
 function createArrowIcon(direction) {
   const ns = 'http://www.w3.org/2000/svg';
@@ -105,7 +114,8 @@ async function persistChange(change, toastMsg = '') {
       resetProxyForm();
     }
     await refreshDiagnostics().catch(err => showToast(err.message));
-    if (toastMsg) showToast(toastMsg);
+    if (res.historyFull) showToast('配置已保存，本次更改超出历史容量，无法撤销');
+    else if (toastMsg) showToast(toastMsg);
     return res;
   } catch (err) {
     await refreshDiagnostics().catch(console.error);
@@ -121,7 +131,7 @@ async function persistChange(change, toastMsg = '') {
 }
 
 function switchTab(tabName) {
-  const valid = ['rules', 'proxies', 'diagnostics', 'settings'];
+  const valid = ['rules', 'groups', 'subscriptions', 'history', 'proxies', 'diagnostics', 'settings'];
   const target = valid.includes(tabName) ? tabName : 'rules';
   activeTab = target;
   document.querySelectorAll('.nav-item').forEach((btn) => {
@@ -133,7 +143,7 @@ function switchTab(tabName) {
   if (location.hash !== `#${target}`) {
     history.replaceState(null, '', `#${target}`);
   }
-  if (target === 'diagnostics') refreshDiagnostics().catch(err => showToast(err.message));
+  if (target === 'diagnostics' || target === 'history') refreshDiagnostics().catch(err => showToast(err.message));
   else renderAll();
 }
 
@@ -168,6 +178,10 @@ function populateProxyDropdowns() {
 function renderSidebarAndBanners() {
   $('sidebarModeSelect').value = state.mode;
   $('navRuleCount').textContent = String(state.rules.length);
+  $('navGroupCount').textContent = String(state.groups.length);
+  const pending = state.subscriptions.filter(feed => feed.check?.pending || feed.check?.error).length;
+  $('navFeedCount').textContent = String(pending);
+  $('navFeedCount').classList.toggle('hidden', !pending);
   $('navProxyCount').textContent = String(state.proxies.length);
 
   const errBadge = $('navErrorCount');
@@ -183,6 +197,65 @@ function renderSidebarAndBanners() {
   }
 }
 
+function updateBulkActions() {
+  $('selectRules').checked = filteredRules.length > 0 && filteredRules.length === selected.size;
+  $('selectRules').indeterminate = selected.size > 0 && selected.size < filteredRules.length;
+  $('selectRules').disabled = !filteredRules.length;
+  $('selectedCount').textContent = selected.size ? `· 已选 ${selected.size} 条` : `(${filteredRules.length})`;
+  $('bulkActions').classList.toggle('hidden', !selected.size);
+}
+
+async function bulk(rules, patch) {
+  if (!rules.length) return;
+  const done = await persistChange({ type: 'BULK_RULES', ids: rules.map(rule => rule.id), expected: rules, ...patch },
+    `已处理 ${rules.length} 条规则`);
+  if (done) {
+    selected.clear();
+    if (activeTab === 'rules') renderRulesTab();
+  }
+}
+
+function viewGroup(group, rule = null) {
+  $('ruleSearchInput').value = '';
+  $('ruleFilterAction').value = 'all';
+  $('auditFilter').value = 'all';
+  selected.clear();
+  switchTab('rules');
+  $('ruleFilterGroup').value = group;
+  showPage(rule ? Math.floor(state.rules.indexOf(rule) / PAGE_SIZE) : 0);
+  const target = rule && [...$('rulesList').children].find(row => row.dataset.id === rule.id);
+  (target || $('rulePanel')).scrollIntoView({ block: target ? 'center' : 'start' });
+  target?.focus({ preventScroll: true });
+}
+
+const management = setupManagement({
+  persist: persistChange, send: sendBg, refresh: refreshDiagnostics, notify: showToast, viewGroup, bulk,
+});
+
+function renderIssue(rule, issue, main) {
+  const detail = document.createElement('div');
+  detail.className = 'issue-text';
+  detail.textContent = issue.reason;
+  const tools = document.createElement('div');
+  tools.className = 'issue-actions';
+  if (issue.blocker) {
+    tools.append(button('定位前置规则', () => viewGroup(ALL_GROUPS, issue.blocker)));
+    if (issue.kind === 'shadow') tools.append(button('移至该规则前', () => persistChange({
+      type: 'MOVE_RULE', id: rule.id, targetId: issue.blocker.id,
+    }, '已调整优先级')));
+  } else if (['bypass', 'partial'].includes(issue.kind) && !issue.reason.startsWith('Chrome')) {
+    tools.append(button('查看白名单', () => {
+      switchTab('proxies');
+      $('bypassTextarea').focus();
+    }));
+  }
+  tools.append(button('本次忽略', () => {
+    ignored.set(rule.id, issue.reason);
+    renderRulesTab();
+  }));
+  main.append(detail, tools);
+}
+
 function renderRulesTab() {
   // Default policy buttons
   $('defaultPolicyGroup').querySelectorAll('.seg-btn').forEach((btn) => {
@@ -190,19 +263,38 @@ function renderRulesTab() {
   });
 
   populateProxyDropdowns();
+  groupOptions($('ruleGroup'), state.groups, null, true);
+  groupOptions($('bulkGroup'), state.groups);
+  groupOptions($('ruleFilterGroup'), state.groups, new Option('全部分组', ALL_GROUPS));
   if (!$('batchModal').classList.contains('hidden')) updateBatchPreview();
   $('ruleProxyWrap').classList.toggle('hidden', $('ruleAction').value === RULE_ACTIONS.DIRECT);
 
   const search = $('ruleSearchInput').value.trim().toLowerCase();
   const filterAction = $('ruleFilterAction').value;
+  const filterGroup = $('ruleFilterGroup').value;
+  const result = $('auditFilter').value;
+  const issues = new Map([...audit].filter(([rule, issue]) => ignored.get(rule.id) !== issue.reason));
+  const counts = { shadow: 0, duplicate: 0, bypass: 0, invalid: 0, partial: 0 };
+  for (const issue of issues.values()) counts[issue.kind]++;
+  const effective = routingRules(state);
+  const disabled = effective.filter(rule => !rule.enabled).length;
+  const ignoredCount = audit.size - issues.size;
+  $('showIgnored').classList.toggle('hidden', !ignoredCount);
+  $('auditSummary').textContent = `覆盖与冲突 ${counts.shadow} · 重复 ${counts.duplicate} · 直连优先 ${counts.bypass + counts.partial} · 失效 ${counts.invalid} · 已停用 ${disabled}`
+    + (ignoredCount ? ` · 已忽略 ${ignoredCount}` : '');
 
   const container = $('rulesList');
   container.innerHTML = '';
 
   const filtered = state.rules
     .map((rule, index) => ({ rule, index }))
-    .filter(({ rule }) => {
+    .filter(({ rule, index }) => {
       if (filterAction !== 'all' && rule.action !== filterAction) return false;
+      if (filterGroup !== ALL_GROUPS && rule.group !== filterGroup) return false;
+      const kind = issues.get(rule)?.kind;
+      if (result === 'issues' && !kind) return false;
+      if (result === 'disabled' && effective[index].enabled) return false;
+      if (!['all', 'issues', 'disabled'].includes(result) && (kind === 'partial' ? 'bypass' : kind) !== result) return false;
       if (search) {
         const hay = `${rule.pattern} ${rule.note || ''}`.toLowerCase();
         if (!hay.includes(search)) return false;
@@ -210,6 +302,10 @@ function renderRulesTab() {
       return true;
     });
 
+  filteredRules = filtered.map(({ rule }) => rule);
+  const visibleIds = new Set(filteredRules.map(rule => rule.id));
+  for (const id of selected) if (!visibleIds.has(id)) selected.delete(id);
+  updateBulkActions();
   const pages = Math.ceil(filtered.length / PAGE_SIZE);
   pageIndex = Math.max(0, Math.min(pageIndex, pages - 1));
   $('rulePages').classList.toggle('hidden', pages <= 1);
@@ -231,13 +327,45 @@ function renderRulesTab() {
 
   for (const { rule, index } of filtered.slice(pageIndex * PAGE_SIZE, (pageIndex + 1) * PAGE_SIZE)) {
     const row = document.createElement('div');
-    row.className = `rule-row${rule.enabled === false ? ' disabled' : ''}`;
+    row.className = `rule-row${effective[index].enabled ? '' : ' disabled'}`;
+    row.dataset.id = rule.id;
+    row.tabIndex = -1;
+    const select = document.createElement('input');
+    select.type = 'checkbox';
+    select.className = 'rule-checkbox';
+    select.checked = selected.has(rule.id);
+    select.setAttribute('aria-label', `选择 ${rule.pattern}`);
+    select.addEventListener('change', () => {
+      if (select.checked) selected.add(rule.id);
+      else selected.delete(rule.id);
+      updateBulkActions();
+    });
+    row.draggable = true;
+    row.addEventListener('dragstart', event => event.dataTransfer.setData('application/x-proxypilot-rule', rule.id));
+    row.addEventListener('dragover', event => {
+      if (!event.dataTransfer.types.includes('application/x-proxypilot-rule')) return;
+      event.preventDefault();
+      const rect = row.getBoundingClientRect();
+      const after = event.clientY > rect.top + rect.height / 2;
+      row.classList.toggle('drop-before', !after);
+      row.classList.toggle('drop-after', after);
+    });
+    row.addEventListener('dragleave', () => row.classList.remove('drop-before', 'drop-after'));
+    row.addEventListener('drop', event => {
+      const after = row.classList.contains('drop-after');
+      row.classList.remove('drop-before', 'drop-after');
+      const id = event.dataTransfer.getData('application/x-proxypilot-rule');
+      if (!id || id === rule.id) return;
+      event.preventDefault();
+      persistChange({ type: 'MOVE_RULE', id, targetId: rule.id, after }, '已调整优先级');
+    });
 
     // Toggle switch
     const switchLabel = document.createElement('label');
     switchLabel.className = 'switch';
     const cb = document.createElement('input');
     cb.type = 'checkbox';
+    cb.setAttribute('aria-label', `启用 ${rule.pattern}`);
     cb.checked = rule.enabled !== false;
     cb.addEventListener('change', () => {
       persistChange(editChange('EDIT_RULE', rule, { enabled: cb.checked }));
@@ -262,14 +390,24 @@ function renderRulesTab() {
     patternEl.textContent = rule.pattern;
 
     topLine.append(typeTag, patternEl);
+    const source = state.subscriptions.find(item => item.id === rule.subscriptionId);
+    const group = state.pausedGroups.includes(rule.group) ? `${rule.group} · 已暂停` : rule.group;
+    for (const text of [group, source && `订阅 · ${source.name}`].filter(Boolean)) {
+      const tag = document.createElement('span');
+      tag.className = 'group-tag';
+      tag.textContent = text;
+      topLine.append(tag);
+    }
     main.appendChild(topLine);
 
-    if (rule.note) {
+    if (rule.note && rule.note !== `常用网站 · ${rule.group}`) {
       const noteEl = document.createElement('div');
       noteEl.className = 'rule-note';
       noteEl.textContent = rule.note;
       main.appendChild(noteEl);
     }
+
+    if (issues.has(rule)) renderIssue(rule, issues.get(rule), main);
 
     // Action pill
     const pill = document.createElement('span');
@@ -319,7 +457,7 @@ function renderRulesTab() {
     });
 
     actions.append(btnUp, btnDown, btnEdit, btnDel);
-    row.append(switchLabel, main, pill, actions);
+    row.append(select, switchLabel, main, pill, actions);
     container.appendChild(row);
   }
 }
@@ -334,6 +472,7 @@ function startEditRule(rule) {
   $('ruleAction').value = rule.action;
   $('ruleProxyId').value = rule.proxyId || '';
   $('ruleNote').value = rule.note || '';
+  $('ruleGroup').value = rule.group || '';
   $('ruleProxyWrap').classList.toggle('hidden', rule.action === RULE_ACTIONS.DIRECT);
   $('ruleFormError').classList.add('hidden');
   $('rulePattern').focus();
@@ -345,6 +484,7 @@ function resetRuleForm() {
   $('btnSubmitRule').textContent = '添加规则';
   $('btnCancelEditRule').classList.add('hidden');
   $('ruleForm').reset();
+  $('ruleGroup').value = '';
   $('ruleType').value = RULE_TYPES.DOMAIN;
   $('ruleAction').value = RULE_ACTIONS.PROXY;
   $('ruleProxyWrap').classList.remove('hidden');
@@ -396,6 +536,14 @@ function runUrlTester() {
   }
 
   $('testerPac').textContent = `PAC 返回：${ev.pacReturn}`;
+  $('testerMatches').replaceChildren();
+  if (ev.manageable) routingRules(state).forEach((rule, index) => {
+    if (!matchesRule(rule, ev.url, ev.host)) return;
+    const status = ev.matchedRule === rule ? '生效' : '未采用';
+    const action = rule.action === 'proxy' ? '代理' : '直连';
+    const match = button(`${index + 1} · ${rule.pattern} · ${action} · ${status}`, () => viewGroup(ALL_GROUPS, rule));
+    $('testerMatches').append(match);
+  });
 }
 
 function renderColorPicker() {
@@ -581,7 +729,7 @@ function renderDiagnosticsTab() {
   const modes = { direct: '直接连接', system: '系统代理', fixed_servers: '固定代理', pac_script: 'PAC 脚本' };
   $('diagEffectiveMode').textContent = proxyControl?.effective
     ? MODE_LABELS[state.mode] : (modes[proxyControl?.value?.mode] || '未知');
-  $('diagRuleCount').textContent = String(state.rules.filter((r) => r.enabled !== false).length);
+  $('diagRuleCount').textContent = String(routingRules(state).filter((r) => r.enabled !== false).length);
 
   $('pacCodeBlock').textContent = generatePacScript(state);
 
@@ -618,6 +766,7 @@ function renderDiagnosticsTab() {
 
 function renderSettingsTab() {
   $('optAutoReload').checked = Boolean(state.settings?.autoReloadOnToggle);
+  $('optAutoReloadBatchProxy').checked = Boolean(state.settings?.autoReloadOnBatchProxy);
   $('optContextMenu').checked = state.settings?.enableContextMenu !== false;
 }
 
@@ -631,27 +780,51 @@ function renderAll() {
   if (activeTab === 'proxies') renderProxiesTab();
   if (activeTab === 'diagnostics') renderDiagnosticsTab();
   if (activeTab === 'settings') renderSettingsTab();
+  if (activeTab === 'groups') management.renderGroups(state);
+  if (activeTab === 'subscriptions') management.renderFeeds(state);
+  if (activeTab === 'history') management.renderHistory(operations);
 }
 
 async function refreshDiagnostics() {
   const request = ++refreshId;
-  const res = await sendBg({ type: 'GET_STATUS' });
+  const res = await sendBg({ type: 'GET_STATUS', includeHistory: activeTab === 'history' });
   if (request !== refreshId) return;
   state = res.state;
+  if (!state.groups || !state.subscriptions || !state.pausedGroups) throw new Error('请在 chrome://extensions/ 重新加载 ProxyPilot');
+  operations = res.history || [];
+  audit = auditRules(state);
   proxyControl = res.proxyControl;
   errorLogs = res.errors || [];
   renderAll();
 }
 
+function previewAudit(items, plan, type) {
+  const resolution = $('batchResolution').value || 'skip';
+  const preview = changeConfig(state, { type, rules: items, snapshot: plan.snapshot, resolution, deduplicate: true });
+  const issues = auditRules(preview);
+  const newIssues = new Map([...issues].filter(([rule, issue]) => {
+    const original = audit.get(rule);
+    return !original || original.kind !== issue.kind || original.blocker?.id !== issue.blocker?.id;
+  }));
+  const details = [...newIssues].slice(0, 3).map(([rule, issue]) => `${rule.pattern}（${issue.reason}）`);
+  $('batchAudit').textContent = newIssues.size ? `预计新增或改变 ${newIssues.size} 个体检问题 · ${details.join('、')}` : '';
+  return issues;
+}
+
 function planJsonImport() {
   const nodes = new Map(state.proxies.map(proxy => [proxy.id, proxy.name]));
   let missing = 0;
-  const items = jsonRules.map(rule => {
+  const source = $('sourceGroup').value;
+  const group = $('batchGroup').value;
+  const items = jsonRules.filter(rule => source === ALL_GROUPS || (rule.group || '') === source).map(item => {
+    const rule = group === ALL_GROUPS ? item : { ...item, group };
     if (!rule.proxyId || nodes.has(rule.proxyId)) return rule;
     missing++;
     return { ...rule, proxyId: null };
   });
   const plan = planImport(state.rules, items);
+  if (JSON.stringify(batchPlan?.snapshot) !== JSON.stringify(plan.snapshot)) $('batchResolution').value = '';
+  const issues = previewAudit(items, plan, 'IMPORT_JSON_RULES');
   const statuses = new Map(plan.insert.map(rule => [rule, '新增']));
   for (const { rule } of plan.conflicts) statuses.set(rule, '冲突');
   const preview = $('jsonRulePreview');
@@ -659,7 +832,10 @@ function planJsonImport() {
     const status = statuses.get(rule) ?? '重复';
     const route = rule.action === RULE_ACTIONS.DIRECT ? '直连' : `代理 · ${nodes.get(rule.proxyId) ?? '默认节点'}`;
     const note = rule.note ? ` · ${rule.note}` : '';
-    return `${status}  ${rule.enabled ? '' : '[停用] '}${rule.pattern}  ${RULE_TYPE_LABELS[rule.type]} · ${route}${note}`;
+    const issue = issues.get(rule);
+    const target = rule.group ? ` · ${rule.group}` : '';
+    const warning = issue ? ` · 注意：${issue.reason}` : '';
+    return `${status}  ${rule.enabled ? '' : '[停用] '}${rule.pattern}  ${RULE_TYPE_LABELS[rule.type]} · ${route}${target}${note}${warning}`;
   }).join('\n');
   preview.setSelectionRange(0, 0);
   preview.scrollTop = 0;
@@ -668,15 +844,17 @@ function planJsonImport() {
 }
 
 function updateBatchPreview() {
-  const previous = batchPlan?.snapshot;
   if (jsonRules) {
     batchPlan = planJsonImport();
   } else {
-    const items = parseBatchLines($('batchTextarea').value, $('batchAction').value, $('batchProxyId').value || null);
-    batchPlan = { ...planImport(state.rules, items), items };
+    const items = parseBatchLines($('batchTextarea').value, $('batchAction').value, $('batchProxyId').value || null)
+      .map(item => ({ ...item, group: $('batchGroup').value }));
+    const plan = planImport(state.rules, items);
+    if (JSON.stringify(batchPlan?.snapshot) !== JSON.stringify(plan.snapshot)) $('batchResolution').value = '';
+    batchPlan = { ...plan, items };
+    previewAudit(items, plan, 'ADD_RULES');
   }
-  const { items, snapshot, conflicts, insert, duplicates, actionConflicts, proxyConflicts } = batchPlan;
-  if (JSON.stringify(previous) !== JSON.stringify(snapshot)) $('batchResolution').value = '';
+  const { items, conflicts, insert, duplicates, actionConflicts, proxyConflicts } = batchPlan;
   $('batchConflictWrap').classList.toggle('hidden', !conflicts.length);
   const repeated = items.length - insert.length - conflicts.length - duplicates;
   const fileHint = jsonRules && repeated ? `文件内有 ${repeated} 条同目标规则，仅取首条。` : '';
@@ -727,7 +905,7 @@ $('ruleForm').addEventListener('submit', async (e) => {
   const proxyId = action === RULE_ACTIONS.PROXY ? ($('ruleProxyId').value || null) : null;
   const note = $('ruleNote').value.trim();
 
-  const candidate = { pattern, type, action, proxyId, note };
+  const candidate = { pattern, type, action, proxyId, note, group: $('ruleGroup').value };
   const check = validateRule(candidate);
   if (!check.valid) {
     $('ruleFormError').textContent = check.error;
@@ -747,12 +925,27 @@ function showPage(index) {
 }
 $('ruleSearchInput').addEventListener('input', () => showPage(0));
 $('ruleFilterAction').addEventListener('change', () => showPage(0));
+$('ruleFilterGroup').addEventListener('change', () => showPage(0));
+$('auditFilter').addEventListener('change', () => showPage(0));
+$('showIgnored').addEventListener('click', () => {
+  ignored.clear();
+  showPage(0);
+});
+$('selectRules').addEventListener('change', () => {
+  selected.clear();
+  if ($('selectRules').checked) for (const rule of filteredRules) selected.add(rule.id);
+  renderRulesTab();
+});
+const selection = () => filteredRules.filter(rule => selected.has(rule.id));
+$('assignGroup').addEventListener('click', () => bulk(selection(), { group: $('bulkGroup').value }));
+$('enableSelected').addEventListener('click', () => bulk(selection(), { enabled: true }));
+$('disableSelected').addEventListener('click', () => bulk(selection(), { enabled: false }));
 $('prevPage').addEventListener('click', () => showPage(pageIndex - 1));
 $('nextPage').addEventListener('click', () => showPage(pageIndex + 1));
 
 $('btnClearAllRules').addEventListener('click', async () => {
   if (state.rules.length === 0) return;
-  if (!confirm(`确定要清空全部 ${state.rules.length} 条分流规则吗？此操作不可撤销。`)) return;
+  if (!confirm(`确定要清空全部 ${state.rules.length} 条分流规则吗？`)) return;
   resetRuleForm();
   await persistChange({ type: 'CLEAR_RULES' }, '已清空全部分流规则');
 });
@@ -767,6 +960,12 @@ function openBatchModal(rules = null, filename = '') {
   const isJson = Boolean(rules);
   $('batchTitle').textContent = isJson ? '导入 JSON 分流规则' : '批量导入分流规则';
   $('jsonFileName').textContent = filename;
+  const sourceNames = [...new Set((rules || []).map(rule => rule.group).filter(Boolean))];
+  $('sourceGroupLabel').classList.toggle('hidden', !sourceNames.length);
+  groupOptions($('sourceGroup'), sourceNames, new Option('全部分组', ALL_GROUPS));
+  $('sourceGroup').value = ALL_GROUPS;
+  groupOptions($('batchGroup'), state.groups, isJson ? new Option('保留文件分组', ALL_GROUPS) : null);
+  $('batchGroup').value = isJson ? ALL_GROUPS : '';
   $('jsonImportFields').classList.toggle('hidden', !isJson);
   for (const id of ['batchInstructions', 'batchDefaults', 'batchTextarea']) {
     $(id).classList.toggle('hidden', isJson);
@@ -819,6 +1018,9 @@ $('batchAction').addEventListener('change', () => {
 });
 $('batchTextarea').addEventListener('input', updateBatchPreview);
 $('batchProxyId').addEventListener('change', updateBatchPreview);
+$('sourceGroup').addEventListener('change', updateBatchPreview);
+$('batchGroup').addEventListener('change', updateBatchPreview);
+$('batchResolution').addEventListener('change', updateBatchPreview);
 
 $('btnConfirmBatch').addEventListener('click', async () => {
   const { items, conflicts, snapshot, insert } = batchPlan;
@@ -846,7 +1048,7 @@ $('btnConfirmBatch').addEventListener('click', async () => {
   if (!result) return;
   if (!jsonRules) $('batchTextarea').value = '';
   closeBatchModal();
-  showToast(`新增 ${result.added} 条，${resolution === 'replace' ? '覆盖' : '跳过冲突'} ${conflicts.length} 条`);
+  if (!result.historyFull) showToast(`新增 ${result.added} 条，${resolution === 'replace' ? '覆盖' : '跳过冲突'} ${conflicts.length} 条`);
 });
 
 // Proxy form
@@ -927,6 +1129,13 @@ $('optAutoReload').addEventListener('change', () => {
   }, '偏好设置已保存');
 });
 
+$('optAutoReloadBatchProxy').addEventListener('change', () => {
+  persistChange({
+    type: 'SET_PREFERENCES',
+    settings: { autoReloadOnBatchProxy: $('optAutoReloadBatchProxy').checked },
+  }, '偏好设置已保存');
+});
+
 $('optContextMenu').addEventListener('change', () => {
   persistChange({
     type: 'SET_PREFERENCES',
@@ -958,7 +1167,7 @@ $('importFileInput').addEventListener('change', async (e) => {
     const text = await file.text();
     const parsed = JSON.parse(text);
     const normalized = parseConfig(parsed);
-    if (!confirm(`确定要导入此配置吗？包含 ${normalized.proxies.length} 个代理节点与 ${normalized.rules.length} 条规则，将覆盖当前设置。`)) {
+    if (!confirm(`确定要导入此配置吗？含 ${normalized.proxies.length} 个代理节点、${normalized.rules.length} 条规则与 ${normalized.subscriptions.length} 个订阅，将覆盖当前设置。`)) {
       return;
     }
     await persistChange({ type: 'SAVE_STATE', state: normalized }, '配置导入成功');
@@ -969,14 +1178,16 @@ $('importFileInput').addEventListener('change', async (e) => {
 
 $('btnResetAll').addEventListener('click', async () => {
   if (!confirm('确定要恢复为初始默认设置吗？所有自定义规则和代理节点都将被清除。')) return;
-  await persistChange({ type: 'SAVE_STATE', state: createDefaultState() }, '已恢复初始默认设置');
+  await persistChange({ type: 'SAVE_STATE', reset: true, state: createDefaultState() }, '已恢复初始默认设置');
 });
 
-$('sidebarVersion').textContent = `v${chrome.runtime.getManifest().version} · Manifest V3`;
+const manifest = chrome.runtime.getManifest();
+$('sidebarVersion').textContent = `v${manifest.version}`;
+$('sidebarVersion').title = `Manifest V${manifest.manifest_version}`;
 
 // Initialize
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes[STORAGE_KEY] && !pendingChanges) {
+  if (area === 'local' && (changes[STORAGE_KEY] || changes[HISTORY_KEY]) && !pendingChanges) {
     refreshDiagnostics().catch(err => showToast(err.message));
   }
 });

@@ -12,6 +12,24 @@ import { STORAGE_KEY } from '../src/core/storage.js';
 async function localEndpoint(t, label, hits) {
   const server = http.createServer((req, res) => {
     hits.push([label, req.headers.host]);
+    if (req.url === '/failures') {
+      const port = server.address().port;
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<!doctype html><script src="http://static.news.test:${port}/app.js"></script>
+        <img src="http://img.news.test:${port}/missing?should-not-cache">
+        <img src="http://img.news.test:${port}/missing?another">
+        <img src="http://offline.news.test:${port}/offline"><img src="/missing">`);
+      return;
+    }
+    if (req.url === '/offline') {
+      req.socket.destroy();
+      return;
+    }
+    if (req.url.startsWith('/missing')) {
+      res.writeHead(404, { 'Content-Type': 'image/png' });
+      res.end();
+      return;
+    }
     if (req.url === '/no-content') {
       res.writeHead(204);
       res.end();
@@ -271,6 +289,139 @@ test('JSON import previews and merges only rules, respecting local exceptions an
   await choose(['good.test', { pattern: 'bad host' }]);
   await page.waitForSelector('#toast.show:has-text("第 2 条规则")');
   assert.deepEqual((await status()).state, updated);
+  assert.deepEqual(errors, []);
+});
+
+test('popup detects HTTP and network failures, filters, adds a selection and undoes it', async t => {
+  const port = await localEndpoint(t, 'direct', []);
+  const { context, page, status, errors } = await launch();
+  t.after(() => context.close());
+  const probe = await context.newPage();
+  await probe.goto(`http://news.test:${port}/failures`);
+  const opened = context.waitForEvent('page');
+  await page.evaluate(() => chrome.tabs.create({ active: false, url: 'src/popup/popup.html' }));
+  const popup = await opened;
+  await popup.waitForSelector('#siteFailures:has-text("HTTP 404")');
+  await popup.waitForSelector('[data-filter="failed"]:has-text("失败 2")');
+  assert.match(await popup.locator('.resource-row').first().innerText(), /失败 2\/2 · HTTP 404/);
+  await popup.click('[data-filter="failed"]');
+  assert.equal(await popup.locator('.resource-row').count(), 2);
+  assert.match(await popup.locator('[data-host="offline.news.test"]').innerText(), /ERR_|连接|未返回数据/);
+  assert.doesNotMatch(JSON.stringify(await page.evaluate(() => chrome.storage.session.get())), /should-not-cache|missing/);
+  await popup.locator('[data-host="img.news.test"] input').check();
+  await popup.click('#btnProxySelected');
+  await popup.waitForSelector('#btnHistory:has-text("批量添加")');
+  assert.deepEqual((await status()).state.rules.map(rule => rule.pattern), ['img.news.test']);
+  await popup.click('#btnUndo');
+  await popup.waitForSelector('#popupUndo', { state: 'hidden' });
+  assert.deepEqual((await status()).state.rules, []);
+  await probe.goto(`http://news.test:${port}/article`);
+  await popup.waitForSelector('[data-filter="failed"]:has-text("失败 0")');
+  await assert.rejects(probe.goto(`http://news.test:${port}/missing`), /ERR_HTTP_RESPONSE_CODE_FAILURE/);
+  await popup.waitForSelector('#siteFailures:has-text("HTTP 404")');
+  await assert.rejects(probe.goto(`http://news.test:${port}/offline`));
+  await popup.waitForSelector('#siteFailures:has-text("服务器未返回数据")');
+  assert.deepEqual(errors, []);
+});
+
+test('group controls, shadowed JSON preview, tester priority and history work together', async t => {
+  const { context, page, status, errors } = await launch();
+  t.after(() => context.close());
+  await page.click('[data-tab="groups"]');
+  await page.fill('#groupName', '代码托管');
+  await page.click('#saveGroup');
+  const group = page.locator('[data-group="代码托管"]');
+  await group.waitFor();
+  await page.click('[data-tab="rules"]');
+  await page.fill('#rulePattern', 'github.com');
+  await page.selectOption('#ruleGroup', '代码托管');
+  await page.click('#btnSubmitRule');
+  await page.waitForSelector('.group-tag:has-text("代码托管")');
+  await page.setInputFiles('#rulesFileInput', {
+    name: 'rules.json', mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify([{ pattern: 'api.github.com', type: 'exact', action: 'direct' }])),
+  });
+  await page.waitForSelector('#batchAudit:has-text("1 个体检问题")');
+  assert.match(await page.inputValue('#jsonRulePreview'), /路由冲突/);
+  await page.click('#btnConfirmBatch');
+  await page.waitForSelector('.rule-row .issue-text');
+  await page.fill('#testerUrlInput', 'api.github.com');
+  assert.equal(await page.locator('#testerMatches button').count(), 2);
+  await page.selectOption('#auditFilter', 'shadow');
+  assert.equal(await page.locator('.rule-row').count(), 1);
+  await page.getByText('移至该规则前').click();
+  await page.waitForSelector('#testerRoute:has-text("直接连接")');
+  await page.selectOption('#auditFilter', 'all');
+  await page.check('#selectRules');
+  await page.selectOption('#bulkGroup', '代码托管');
+  await page.click('#assignGroup');
+  await page.waitForSelector('#bulkActions', { state: 'hidden' });
+  await page.click('[data-tab="groups"]');
+  await group.locator('.switch').click();
+  await group.getByText(/分组已暂停/).waitFor();
+  const paused = (await status()).state;
+  assert.deepEqual(paused.pausedGroups, ['代码托管']);
+  assert.ok(paused.rules.every(rule => rule.enabled && rule.group === '代码托管'));
+  await page.click('[data-tab="history"]');
+  await page.locator('#historyList .record').first().getByText('撤销').click();
+  await page.waitForSelector('#historyList:has-text("已撤销")');
+  assert.deepEqual((await status()).state.pausedGroups, []);
+  await page.click('[data-tab="groups"]');
+  await group.getByText('重命名').click();
+  await page.fill('#groupName', '开发');
+  await page.click('#saveGroup');
+  await page.waitForSelector('[data-group="开发"]');
+  assert.ok((await status()).state.rules.every(rule => rule.group === '开发'));
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: '导出 JSON', exact: true }).click();
+  assert.equal((await download).suggestedFilename(), 'proxypilot-开发.json');
+  await page.getByText('查看规则').click();
+  assert.equal(await page.inputValue('#ruleFilterGroup'), '开发');
+  assert.deepEqual(errors, []);
+});
+
+test('subscription preview and refresh preserve overrides and survive bad JSON', async t => {
+  let payload = ['one.test', 'two.test'];
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(payload ? JSON.stringify(payload) : 'invalid json');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const { context, page, status, errors, send } = await launch();
+  t.after(() => context.close());
+  await page.click('[data-tab="subscriptions"]');
+  await page.fill('#feedName', '测试源');
+  await page.fill('#feedUrl', `http://127.0.0.1:${server.address().port}/rules.json`);
+  await page.click('#saveFeed');
+  await page.waitForSelector('#feedSummary:has-text("新增 2")');
+  assert.equal((await status()).state.rules.length, 0);
+  await page.click('#applyFeed');
+  await page.waitForSelector('#feedPreview', { state: 'hidden' });
+  const first = (await status()).state;
+  assert.equal(first.rules.length, 2);
+  assert.ok(await page.evaluate(() => chrome.alarms.get('proxypilot:subscriptions')));
+  const local = await send({ type: 'QUICK_SITE_ACTION', action: 'direct', targetHost: 'one.test', matchType: 'domain' });
+  assert.ok(local.ok, local.error);
+  payload = ['one.test', 'three.test'];
+  await page.getByText('检查更新', { exact: true }).click();
+  await page.waitForSelector('#feedSummary:has-text("移除 1 · 跳过 1")');
+  await page.click('#applyFeed');
+  await page.waitForSelector('#feedPreview', { state: 'hidden' });
+  const second = (await status()).state;
+  assert.deepEqual(second.rules.map(rule => [rule.pattern, rule.action]), [['one.test', 'direct'], ['three.test', 'proxy']]);
+  payload = null;
+  await page.getByText('检查更新', { exact: true }).click();
+  await page.waitForSelector('#feedList .form-error');
+  assert.deepEqual((await status()).state.rules, second.rules);
+  await page.getByText('暂停', { exact: true }).click();
+  await page.waitForSelector('#feedList:has-text("已暂停")');
+  assert.equal(await page.evaluate(() => chrome.alarms.get('proxypilot:subscriptions')), undefined);
+  page.once('dialog', dialog => dialog.accept());
+  await page.getByText('连同规则删除', { exact: true }).click();
+  await page.waitForSelector('#feedList:has-text("暂无规则订阅")');
+  assert.deepEqual((await status()).state.rules.map(rule => rule.pattern), ['one.test']);
   assert.deepEqual(errors, []);
 });
 

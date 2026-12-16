@@ -1,6 +1,7 @@
 import { normalizeState } from './defaults.js';
 
 export const STORAGE_KEY = 'proxypilot_state';
+export const HISTORY_KEY = 'proxypilot_history';
 export const ERROR_LOG_KEY = 'proxypilot_errors';
 const MAX_ERROR_LOG = 30;
 
@@ -11,10 +12,45 @@ export async function loadState() {
   return state;
 }
 
+export async function loadHistory() {
+  const data = await chrome.storage.local.get(HISTORY_KEY);
+  return Array.isArray(data[HISTORY_KEY]) ? data[HISTORY_KEY] : [];
+}
+
 export async function saveState(state) {
   const normalized = normalizeState(state);
   await chrome.storage.local.set({ [STORAGE_KEY]: normalized });
   return normalized;
+}
+
+export async function saveWithHistory(state, history) {
+  const limit = chrome.storage.local.QUOTA_BYTES ?? 10485760;
+  const encoder = new TextEncoder();
+  const size = value => encoder.encode(JSON.stringify(value)).length + 1;
+  let remaining = Math.min(4 * 1024 * 1024, limit - size(state) - 65536);
+  const records = [];
+  for (let record of history.slice(0, 50)) {
+    let bytes = size(record);
+    if (bytes > remaining && !records.length) {
+      const { id, title, timestamp, detail } = record;
+      record = { id, title, timestamp, detail, oversized: true };
+      bytes = size(record);
+    }
+    if (bytes > remaining) break;
+    remaining -= bytes;
+    records.push(record);
+  }
+  // Chrome writes both keys together. Trim old records if unrelated local
+  // storage (e.g. error logs) leaves less room than the estimated budget.
+  while (true) {
+    try {
+      await chrome.storage.local.set({ [STORAGE_KEY]: state, [HISTORY_KEY]: records });
+      return records;
+    } catch (error) {
+      if (!records.length || !/quota/i.test(error.message)) throw error;
+      records.length = Math.floor(records.length / 2);
+    }
+  }
 }
 
 export async function loadErrors() {
