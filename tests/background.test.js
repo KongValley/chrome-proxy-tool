@@ -23,8 +23,17 @@ async function setup(t, sessionQuota = 10485760) {
   const unused = { addListener() {} };
   const settings = {
     async get() { return structuredClone(status); },
+    async clear({ scope }) {
+      assert.equal(scope, 'regular');
+      calls.push('clear');
+      if (status.levelOfControl === 'controlled_by_this_extension') {
+        status.levelOfControl = 'controllable_by_this_extension';
+        status.value = { mode: 'system' };
+      }
+    },
     async set({ value }) {
       calls.push(value.mode);
+      status.levelOfControl = 'controlled_by_this_extension';
       status.value = structuredClone(value);
     },
   };
@@ -256,6 +265,100 @@ test('rejected settings and failed persistence never report success or replace t
   assert.equal(status.value.mode, 'direct');
   assert.equal(storage[STORAGE_KEY].mode, 'direct');
   assert.equal((await loadErrors()).length, 2);
+});
+
+test('the master switch is local and survives config edits, imports and undo', async t => {
+  const { change, send, calls, storage, menus, startup, status } = await setup(t);
+  delete storage[STORAGE_KEY].enabled;
+  await startup();
+  assert.ok(menus.size);
+  assert.equal((await send({ type: 'GET_STATUS' })).state.enabled, true);
+  assert.equal((await change({ type: 'SET_ENABLED', enabled: 'false' })).ok, false);
+  const off = await change({ type: 'SET_ENABLED', enabled: false });
+  assert.equal(off.state.mode, 'direct');
+  assert.equal(off.proxyControl.effective, false);
+  assert.equal(menus.size, 0);
+  const shortcut = await send({ type: 'QUICK_SITE_ACTION', targetHost: 'x.test', action: 'proxy' });
+  assert.equal(shortcut.ok, false);
+  const imported = await send({ type: 'SAVE_STATE', state: createDefaultState() });
+  assert.equal(imported.state.enabled, false);
+  assert.equal(imported.state.mode, 'auto');
+  const edit = await change({ type: 'SET_MODE', mode: 'global' });
+  assert.equal((await send({ type: 'UNDO', id: edit.undoId })).state.mode, 'auto');
+  assert.deepEqual(calls, ['clear']);
+  status.levelOfControl = 'controlled_by_other_extensions';
+  assert.equal((await change({ type: 'SET_ENABLED', enabled: true })).ok, false);
+  assert.equal(storage[STORAGE_KEY].enabled, false);
+  assert.equal(menus.size, 0);
+  status.levelOfControl = 'controllable_by_this_extension';
+  const on = await change({ type: 'SET_ENABLED', enabled: true });
+  assert.equal(on.proxyControl.effective, true);
+  assert.deepEqual(calls, ['clear', 'pac_script']);
+  assert.ok(menus.size);
+});
+
+test('failed master switch writes roll Chrome control back in both directions', async t => {
+  const { change, send, local, status, calls, storage } = await setup(t);
+  const save = local.set;
+  const reject = data => {
+    if (data[STORAGE_KEY]) throw new Error('write failed');
+    return save(data);
+  };
+  local.set = reject;
+  assert.equal((await change({ type: 'SET_ENABLED', enabled: false })).ok, false);
+  assert.deepEqual(calls, ['clear', 'direct']);
+  assert.equal(storage[STORAGE_KEY].enabled, true);
+  assert.equal((await send({ type: 'GET_STATUS' })).proxyControl.effective, true);
+  local.set = save;
+  assert.ok((await change({ type: 'SET_ENABLED', enabled: false })).ok);
+  local.set = reject;
+  assert.equal((await change({ type: 'SET_ENABLED', enabled: true })).ok, false);
+  assert.equal(status.levelOfControl, 'controllable_by_this_extension');
+  assert.equal(storage[STORAGE_KEY].enabled, false);
+  assert.deepEqual(calls.slice(-2), ['direct', 'clear']);
+});
+
+test('switching off cancels subscriptions and stops request tracking and proxy auth', async t => {
+  const { change, send, auth, session, commit, onRequest, alarms, alarmHandler, storage } = await setup(t);
+  const feed = { id: 'a', name: '站点', url: 'https://feed.test/', interval: 1, group: '', enabled: true, autoApply: true };
+  const state = storage[STORAGE_KEY];
+  state.mode = 'global';
+  state.proxies[0].username = 'account';
+  await change({ type: 'SAVE_SUBSCRIPTION', feed, original: null });
+  const tab = { id: 1, url: 'https://site.test/' };
+  chrome.tabs.query = async () => [tab];
+  const details = { isProxy: true, url: tab.url, requestId: 'req', challenger: { host: '127.0.0.1', port: 7890 } };
+  assert.equal((await auth(details)).authCredentials.username, 'account');
+  const request = host => onRequest({ tabId: tab.id, frameId: 0, documentId: 'doc', type: 'image', url: 'https://' + host });
+  commit(tab.id, 'doc', tab.url);
+  request('first.test');
+  const status = () => send({ type: 'GET_STATUS', includeRequests: true });
+  assert.ok((await status()).pageRequests.origins['https://first.test']);
+  let started;
+  const downloading = new Promise(resolve => { started = resolve; });
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = (_, { signal }) => new Promise((resolve, reject) => {
+    started(signal);
+    signal.addEventListener('abort', () => reject(signal.reason));
+  });
+  const checking = alarmHandler([...alarms.values()][0]);
+  const signal = await downloading;
+  assert.ok((await change({ type: 'SET_ENABLED', enabled: false })).ok);
+  assert.ok(signal.aborted);
+  await checking;
+  assert.equal(alarms.size, 0);
+  assert.equal((await send({ type: 'CHECK_SUBSCRIPTION', id: feed.id })).ok, false);
+  assert.deepEqual(await auth(details), {});
+  request('disabled.test');
+  const off = await status();
+  assert.equal(off.pageRequests, undefined);
+  assert.equal(off.evaluation, null);
+  assert.equal(off.state.subscriptions[0].check, null);
+  assert.ok(session['auth:http://127.0.0.1:7890']);
+  assert.ok((await change({ type: 'SET_ENABLED', enabled: true })).ok);
+  assert.equal(alarms.size, 1);
+  assert.deepEqual((await status()).pageRequests.origins, {});
 });
 
 test('serial writes preserve independent changes and preferences skip proxy application', async t => {

@@ -4,6 +4,11 @@ import { HISTORY_KEY, STORAGE_KEY } from '../core/storage.js';
 
 const els = {
   headerSubtitle: document.getElementById('headerSubtitle'),
+  masterSwitch: document.getElementById('masterSwitch'),
+  disabledPanel: document.getElementById('disabledPanel'),
+  resumeHint: document.getElementById('resumeHint'),
+  modeSection: document.getElementById('modeSection'),
+  siteCard: document.getElementById('siteCard'),
   btnReloadTab: document.getElementById('btnReloadTab'),
   btnOpenOptions: document.getElementById('btnOpenOptions'),
   conflictBanner: document.getElementById('conflictBanner'),
@@ -326,7 +331,20 @@ function render() {
     [MODES.GLOBAL]: '全局代理模式',
     [MODES.SYSTEM]: '跟随系统代理',
   };
-  els.headerSubtitle.textContent = modeLabels[state.mode] || '';
+  els.masterSwitch.checked = state.enabled;
+  els.headerSubtitle.textContent = state.enabled ? modeLabels[state.mode] : '已关闭';
+  els.disabledPanel.classList.toggle('hidden', state.enabled);
+  els.modeSection.classList.toggle('hidden', !state.enabled);
+  els.siteCard.classList.toggle('hidden', !state.enabled);
+  els.btnReloadTab.classList.toggle('hidden', !state.enabled);
+  els.popupUndo.classList.toggle('hidden', !state.enabled || !latestOperation);
+  const showProxySelector = state.enabled && (state.mode === MODES.AUTO || state.mode === MODES.GLOBAL);
+  els.proxySelectSection.classList.toggle('hidden', !showProxySelector);
+  if (!state.enabled) {
+    els.resumeHint.textContent = `重新开启后将恢复「${modeLabels[state.mode]}」。`;
+    els.footerSummary.textContent = `${state.rules.length} 条规则 · ${state.proxies.length} 个代理节点`;
+    return;
+  }
 
   // Mode buttons
   els.modeGrid.querySelectorAll('.mode-btn').forEach((btn) => {
@@ -334,9 +352,6 @@ function render() {
   });
 
   // Active proxy selector
-  const showProxySelector = state.mode === MODES.AUTO || state.mode === MODES.GLOBAL;
-  els.proxySelectSection.classList.toggle('hidden', !showProxySelector);
-
   els.activeProxySelect.innerHTML = '';
   if (state.proxies.length === 0) {
     const opt = document.createElement('option');
@@ -421,6 +436,8 @@ async function loadInitialStatus() {
   const request = ++refreshId;
   const res = await sendBgMessage({ type: 'GET_STATUS', includeRequests: true, includeHistory: true });
   if (request !== refreshId) return;
+  if (typeof res.state.enabled !== 'boolean') throw new Error('请在 chrome://extensions/ 重新加载 ProxyPilot');
+  if (!currentState) els.masterSwitch.disabled = false;
   const initial = !currentState || currentEval?.host !== res.evaluation?.host;
   if (pageRequests?.documentId !== res.pageRequests?.documentId) {
     selectedHosts.clear();
@@ -434,7 +451,6 @@ async function loadInitialStatus() {
   currentTab = res.activeTab;
   currentEval = res.evaluation;
   latestOperation = res.history?.find(entry => !entry.undone);
-  els.popupUndo.classList.toggle('hidden', !latestOperation);
   if (latestOperation) {
     els.btnHistory.textContent = `最近 · ${latestOperation.title}`;
     els.btnUndo.classList.toggle('hidden', Boolean(latestOperation.oversized));
@@ -446,10 +462,10 @@ async function loadInitialStatus() {
     selectedScope = exactMatch ? 'exact' : 'domain';
   }
 
-  els.conflictBanner.classList.toggle('hidden', !res.proxyControl?.controlledByOther);
+  els.conflictBanner.classList.toggle('hidden', !currentState.enabled || !res.proxyControl?.controlledByOther);
 
   const recentError = Array.isArray(res.errors) && res.errors.length > 0 ? res.errors[0] : null;
-  if (recentError && Date.now() - recentError.timestamp < 10 * 60 * 1000) {
+  if (currentState.enabled && recentError && Date.now() - recentError.timestamp < 10 * 60 * 1000) {
     els.errorBannerText.textContent = `最近错误：${recentError.error}`;
     els.errorBanner.classList.remove('hidden');
   } else {
@@ -582,6 +598,14 @@ async function handleProxyAllResources(hosts) {
 }
 
 // Event listeners
+els.masterSwitch.addEventListener('change', async () => {
+  els.masterSwitch.disabled = true;
+  try {
+    await saveAndRefresh({ type: 'SET_ENABLED', enabled: els.masterSwitch.checked });
+  } finally {
+    els.masterSwitch.disabled = false;
+  }
+});
 els.btnProxyAllResources.addEventListener('click', () => handleProxyAllResources(visibleHosts));
 els.btnProxySelected.addEventListener('click', () => handleProxyAllResources([...selectedHosts]));
 els.resourceFilters.addEventListener('click', event => {

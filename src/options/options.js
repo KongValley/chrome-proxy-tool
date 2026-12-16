@@ -176,6 +176,9 @@ function populateProxyDropdowns() {
 }
 
 function renderSidebarAndBanners() {
+  $('masterSwitch').checked = state.enabled;
+  $('disabledHint').classList.toggle('hidden', state.enabled);
+  $('modeLabel').textContent = state.enabled ? '当前工作模式' : '开启后使用的模式';
   $('sidebarModeSelect').value = state.mode;
   $('navRuleCount').textContent = String(state.rules.length);
   $('navGroupCount').textContent = String(state.groups.length);
@@ -188,7 +191,7 @@ function renderSidebarAndBanners() {
   errBadge.textContent = String(errorLogs.length);
   errBadge.classList.toggle('hidden', errorLogs.length === 0);
 
-  const conflict = !proxyControl?.effective;
+  const conflict = state.enabled && !proxyControl?.effective;
   $('globalConflictAlert').classList.toggle('hidden', !conflict);
   if (conflict) {
     $('conflictLevelText').textContent = proxyControl?.controlledByOther
@@ -520,6 +523,7 @@ function runUrlTester() {
     pill.textContent = '直接连接';
   }
 
+  if (!state.enabled && ev.manageable) pill.textContent = '开启后 · ' + pill.textContent;
   const detail = $('testerDetail');
   if (!ev.manageable) {
     detail.textContent = '请输入有效的 http/https 网址或域名';
@@ -539,7 +543,7 @@ function runUrlTester() {
   $('testerMatches').replaceChildren();
   if (ev.manageable) routingRules(state).forEach((rule, index) => {
     if (!matchesRule(rule, ev.url, ev.host)) return;
-    const status = ev.matchedRule === rule ? '生效' : '未采用';
+    const status = ev.matchedRule === rule ? (state.enabled ? '生效' : '开启后生效') : '未采用';
     const action = rule.action === 'proxy' ? '代理' : '直连';
     const match = button(`${index + 1} · ${rule.pattern} · ${action} · ${status}`, () => viewGroup(ALL_GROUPS, rule));
     $('testerMatches').append(match);
@@ -723,8 +727,9 @@ function resetProxyForm() {
 
 function renderDiagnosticsTab() {
   const level = proxyControl?.levelOfControl || 'unknown';
-  $('diagControlStatus').textContent = CONTROL_LABELS[level] || level;
-  $('diagControlStatus').style.color = proxyControl?.controlledByOther ? 'var(--danger)' : 'var(--success)';
+  const control = $('diagControlStatus');
+  control.textContent = state.enabled ? CONTROL_LABELS[level] || level : 'ProxyPilot 已关闭';
+  control.style.color = state.enabled ? (proxyControl?.controlledByOther ? 'var(--danger)' : 'var(--success)') : 'var(--text-muted)';
 
   const modes = { direct: '直接连接', system: '系统代理', fixed_servers: '固定代理', pac_script: 'PAC 脚本' };
   $('diagEffectiveMode').textContent = proxyControl?.effective
@@ -789,6 +794,8 @@ async function refreshDiagnostics() {
   const request = ++refreshId;
   const res = await sendBg({ type: 'GET_STATUS', includeHistory: activeTab === 'history' });
   if (request !== refreshId) return;
+  if (typeof res.state.enabled !== 'boolean') throw new Error('请在 chrome://extensions/ 重新加载 ProxyPilot');
+  if (!state) $('masterSwitch').disabled = false;
   state = res.state;
   if (!state.groups || !state.subscriptions || !state.pausedGroups) throw new Error('请在 chrome://extensions/ 重新加载 ProxyPilot');
   operations = res.history || [];
@@ -873,10 +880,21 @@ window.addEventListener('hashchange', () => {
   switchTab(location.hash.replace(/^#/, ''));
 });
 
+$('masterSwitch').addEventListener('change', async event => {
+  const toggle = event.target;
+  toggle.disabled = true;
+  try {
+    await persistChange({ type: 'SET_ENABLED', enabled: toggle.checked });
+  } finally {
+    toggle.checked = state.enabled;
+    toggle.disabled = false;
+  }
+});
+
 $('sidebarModeSelect').addEventListener('change', () => {
   persistChange(
     { type: 'SET_MODE', mode: $('sidebarModeSelect').value },
-    `已切换至${MODE_LABELS[$('sidebarModeSelect').value]}`
+    state.enabled ? `已切换至${MODE_LABELS[$('sidebarModeSelect').value]}` : '工作模式已保存，开启后生效'
   );
 });
 
@@ -1144,7 +1162,8 @@ $('optContextMenu').addEventListener('change', () => {
 });
 
 $('btnExportConfig').addEventListener('click', () => {
-  const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+  const { enabled, ...config } = state;
+  const blob = new Blob([JSON.stringify(config, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   const dateStr = new Date().toISOString().slice(0, 10);

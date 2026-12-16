@@ -246,6 +246,9 @@ function importRules(state, change) {
 export function changeConfig(state, change) {
   const { rules, proxies } = state;
   switch (change.type) {
+    case 'SET_ENABLED':
+      requireValid(typeof change.enabled === 'boolean', '总开关状态无效');
+      return { ...state, enabled: change.enabled };
     case 'SET_MODE':
       return { ...state, mode: change.mode };
     case 'SET_DEFAULT_ACTION':

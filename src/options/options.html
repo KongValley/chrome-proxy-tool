@@ -22,7 +22,15 @@
       </div>
 
       <div class="sidebar-mode-box">
-        <label class="field-label" for="sidebarModeSelect">当前工作模式</label>
+        <label class="master-switch" title="开启或关闭 ProxyPilot">
+          插件总开关
+          <span class="switch">
+            <input id="masterSwitch" type="checkbox" role="switch" aria-label="ProxyPilot 总开关" disabled />
+            <span class="switch-slider"></span>
+          </span>
+        </label>
+        <div id="disabledHint" class="card-sub hidden" role="status">已关闭，配置将在开启后生效。</div>
+        <label id="modeLabel" class="field-label" for="sidebarModeSelect">当前工作模式</label>
         <select id="sidebarModeSelect" class="select">
           <option value="auto">智能分流（按规则）</option>
           <option value="global">全局代理</option>

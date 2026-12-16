@@ -49,8 +49,9 @@ export function observePageRequests(getState) {
   }
 
   // Serialize navigation, request and storage events, including on worker wake-up.
-  function enqueue(operation) {
+  function enqueue(operation, { cleanup = false } = {}) {
     const result = pending.then(async () => {
+      if (!cleanup && !(await getState()).enabled) return null;
       if (!loaded) await restore();
       return operation();
     });
@@ -61,6 +62,15 @@ export function observePageRequests(getState) {
   function scheduleSave(page) {
     if (page) dirty.add(page);
     timer ??= setTimeout(() => enqueue(flush), 150);
+  }
+
+  function clearPageRequests() {
+    return enqueue(async () => {
+      clearTimeout(timer);
+      responseErrors.clear();
+      for (const page of pages.values()) discard(page);
+      await flush();
+    }, { cleanup: true });
   }
 
   async function flush() {
@@ -214,16 +224,18 @@ export function observePageRequests(getState) {
   // and have no documentId. Bind HTTP status at commit, not to the old page.
   chrome.webRequest.onHeadersReceived?.addListener(({ tabId, url, requestId, statusCode }) => {
     if (tabId < 0) return;
-    if (statusCode < 400) {
-      responseErrors.delete(tabId);
-      return;
-    }
-    responseErrors.set(tabId, { requestId, statusCode, origin: new URL(url).origin });
+    enqueue(() => {
+      if (statusCode < 400) {
+        responseErrors.delete(tabId);
+        return;
+      }
+      responseErrors.set(tabId, { requestId, statusCode, origin: new URL(url).origin });
+    });
   }, { ...filter, types: ['main_frame'] });
   chrome.webNavigation.onCommitted.addListener(details => {
-    const failure = details.frameId === 0 && responseErrors.get(details.tabId);
-    if (failure) responseErrors.delete(details.tabId);
     enqueue(() => {
+      const failure = details.frameId === 0 && responseErrors.get(details.tabId);
+      if (failure) responseErrors.delete(details.tabId);
       commit(details);
       if (failure && new URL(details.url).origin === failure.origin) {
         return record({ ...details, type: 'main_frame', statusCode: failure.statusCode }, true);
@@ -233,9 +245,9 @@ export function observePageRequests(getState) {
   chrome.webNavigation.onErrorOccurred?.addListener(details => {
     if (details.frameId !== 0 || !details.documentId || details.error === 'net::ERR_ABORTED' ||
         !parseUrlInfo(details.url).manageable) return;
-    const failure = responseErrors.get(details.tabId);
-    responseErrors.delete(details.tabId);
     enqueue(() => {
+      const failure = responseErrors.get(details.tabId);
+      responseErrors.delete(details.tabId);
       commit(details);
       if (failure && failure.origin === new URL(details.url).origin) {
         return record({ ...details, type: 'main_frame', error: null, statusCode: failure.statusCode }, true);
@@ -246,10 +258,12 @@ export function observePageRequests(getState) {
   function observe(details, finished) {
     if (details.tabId < 0) return;
     if (details.type === 'main_frame') {
-      const response = responseErrors.get(details.tabId);
-      if (!finished || (details.error === 'net::ERR_ABORTED' && response?.requestId === details.requestId)) {
-        responseErrors.delete(details.tabId);
-      }
+      enqueue(() => {
+        const response = responseErrors.get(details.tabId);
+        if (!finished || (details.error === 'net::ERR_ABORTED' && response?.requestId === details.requestId)) {
+          responseErrors.delete(details.tabId);
+        }
+      });
       return;
     }
     if (details.error === 'net::ERR_ABORTED') return;
@@ -259,8 +273,8 @@ export function observePageRequests(getState) {
   chrome.webRequest.onCompleted?.addListener(details => observe(details, true), filter);
   chrome.webRequest.onErrorOccurred?.addListener(details => observe(details, true), filter);
   chrome.tabs.onRemoved.addListener(tabId => {
-    responseErrors.delete(tabId);
     enqueue(() => {
+      responseErrors.delete(tabId);
       for (const page of pages.values()) {
         if (page.tabId === tabId) discard(page);
       }
@@ -268,7 +282,7 @@ export function observePageRequests(getState) {
     });
   });
 
-  return async function getPageRequests(tab) {
+  async function getPageRequests(tab) {
     const info = parseUrlInfo(tab?.url);
     if (!info.manageable) return null;
     const frame = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 }).catch(() => null);
@@ -280,5 +294,7 @@ export function observePageRequests(getState) {
       touch(page);
       return page;
     });
-  };
+  }
+
+  return { getPageRequests, clearPageRequests };
 }

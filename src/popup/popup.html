@@ -30,8 +30,20 @@
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
           </svg>
         </button>
+        <label class="master-switch" title="开启或关闭 ProxyPilot">
+          总开关
+          <span class="switch">
+            <input id="masterSwitch" type="checkbox" role="switch" aria-label="ProxyPilot 总开关" disabled />
+            <span class="switch-slider"></span>
+          </span>
+        </label>
       </div>
     </header>
+
+    <section id="disabledPanel" class="card hidden" role="status">
+      <strong>代理设置已交还 Chrome</strong>
+      <div id="resumeHint"></div>
+    </section>
 
     <div id="conflictBanner" class="alert alert-warning hidden">
       <svg class="ui-icon alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -54,7 +66,7 @@
       </div>
     </div>
 
-    <section class="section">
+    <section id="modeSection" class="section">
       <div class="section-label">工作模式</div>
       <div class="mode-grid" id="modeGrid">
         <button class="mode-btn" data-mode="direct">
@@ -87,7 +99,7 @@
       </div>
     </section>
 
-    <section class="card site-card">
+    <section id="siteCard" class="card site-card">
       <div class="site-card-top">
         <div class="site-identity">
           <div class="section-label">当前网页</div>

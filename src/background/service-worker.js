@@ -41,7 +41,7 @@ async function getState() {
   if (cachedState) return cachedState;
   loading ??= loadState().then(async state => {
     try {
-      await validateRouting(state);
+      if (state.enabled) await validateRouting(state);
     } catch (error) {
       routingError = error.message;
     }
@@ -128,7 +128,7 @@ function isEffective(config, control) {
 }
 
 function stateIsEffective(state, control) {
-  if (state !== cachedState || routingError) return false;
+  if (!state.enabled || state !== cachedState || routingError) return false;
   cachedConfig ??= buildChromeProxyConfig(state);
   return isEffective(cachedConfig, control);
 }
@@ -150,23 +150,36 @@ async function restoreProxy(previous) {
 
 async function commitState(next, { initialize = false, preferencesOnly = false, change, history } = {}) {
   const prior = cachedState;
+  const enabledChanged = prior?.enabled !== next.enabled;
   let entry;
   if (change) {
     entry = historyEntry(prior, next, change);
     if (entry) history = [entry, ...await loadHistory()];
   }
   const previous = await getProxyControlStatus();
-  const config = preferencesOnly && cachedConfig ? cachedConfig : buildChromeProxyConfig(next);
+  let config = cachedConfig;
   let control = previous;
   let applied = false;
   let storedHistory;
   try {
-    if (!preferencesOnly) await validateRouting(next);
-    if (!preferencesOnly && !isEffective(config, previous)) {
-      await applyProxySettings(config, previous);
+    if (!next.enabled && (initialize || enabledChanged)) {
+      // Clear our own setting even when a higher-priority extension masks it.
+      await chrome.proxy.settings.clear({ scope: 'regular' });
       applied = true;
+      config = null;
       control = await getProxyControlStatus();
-      if (!isEffective(config, control)) throw new Error(control.error || 'Chrome 未应用所选代理配置');
+      if (control.error || control.levelOfControl === 'controlled_by_this_extension') {
+        throw new Error(control.error || 'Chrome 未释放代理控制权');
+      }
+    } else if (next.enabled && !preferencesOnly) {
+      await validateRouting(next);
+      config = buildChromeProxyConfig(next);
+      if (!isEffective(config, previous)) {
+        await applyProxySettings(config, previous);
+        applied = true;
+        control = await getProxyControlStatus();
+        if (!isEffective(config, control)) throw new Error(control.error || 'Chrome 未应用所选代理配置');
+      }
     }
     if (history) storedHistory = await saveWithHistory(next, history);
     else if (!initialize) await saveState(next);
@@ -185,14 +198,19 @@ async function commitState(next, { initialize = false, preferencesOnly = false, 
     await appendError({ error: '保存或应用代理设置失败', details: reason, fatal: true }).catch(console.error);
     throw new Error(reason);
   }
-  if (!preferencesOnly) {
+  if (!next.enabled && (initialize || enabledChanged)) {
+    authAttempts.clear();
+    for (const controller of inFlight.values()) controller.abort();
+    await clearPageRequests().catch(console.error);
+  }
+  if (!preferencesOnly && (next.enabled || initialize || enabledChanged)) {
     badgeStatus = stateIsEffective(next, control);
     await refreshAllActiveTabBadges(next);
   }
-  if (initialize || prior?.mode !== next.mode || prior?.settings.enableContextMenu !== next.settings.enableContextMenu) {
+  if (initialize || enabledChanged || prior?.mode !== next.mode || prior?.settings.enableContextMenu !== next.settings.enableContextMenu) {
     await syncContextMenus(next);
   }
-  if (!initialize && next.subscriptions !== prior?.subscriptions) await syncAlarm(next).catch(console.error);
+  if (!initialize && (enabledChanged || next.subscriptions !== prior?.subscriptions)) await syncAlarm(next).catch(console.error);
   control.effective = stateIsEffective(next, control);
   const historyFull = Boolean(entry && !storedHistory?.[0]?.patch);
   return { ok: true, state: next, proxyControl: control, undoId: historyFull ? null : entry?.id, historyFull };
@@ -200,18 +218,21 @@ async function commitState(next, { initialize = false, preferencesOnly = false, 
 
 async function updateBadgeForTab(tabId, url, state) {
   if (typeof tabId !== 'number' || tabId < 0) return;
-  if (badgeStatus === null) {
+  if (state.enabled && badgeStatus === null) {
     const status = await getProxyControlStatus();
     if (state === cachedState) badgeStatus = stateIsEffective(state, status);
   }
   if (state !== cachedState) return;
 
-  const result = evaluateUrl(state, url || '');
+  const result = state.enabled ? evaluateUrl(state, url || '') : null;
   let text = '';
   let color = '#64748b';
   let title = 'ProxyPilot 代理管家';
 
-  if (!badgeStatus) {
+  if (!state.enabled) {
+    text = '关';
+    title = 'ProxyPilot · 已关闭';
+  } else if (!badgeStatus) {
     text = '!';
     color = '#dc2626';
     title = 'ProxyPilot · 配置未生效，请查看诊断';
@@ -278,7 +299,7 @@ function syncContextMenus(state) {
   menuSyncQueue = menuSyncQueue.then(async () => {
     try {
       await chrome.contextMenus.removeAll();
-      if (!state.settings?.enableContextMenu) return;
+      if (!state.enabled || !state.settings?.enableContextMenu) return;
 
       chrome.contextMenus.create({
         id: MENU_ROOT,
@@ -319,7 +340,7 @@ async function initializeExtension() {
   const state = await getState();
   await syncAlarm(state).catch(console.error);
   const unknown = state.bypassList.filter(entry => !parseBypass(entry));
-  if (unknown.length) {
+  if (state.enabled && unknown.length) {
     await appendError({ error: '已保留未识别的旧白名单条目，请核对', details: unknown.join('、') });
   }
   await commitState(state, { initialize: true });
@@ -327,20 +348,21 @@ async function initializeExtension() {
 
 chrome.runtime.onInstalled.addListener(() => enqueue(initializeExtension).catch(console.error));
 chrome.runtime.onStartup.addListener(() => enqueue(initializeExtension).catch(console.error));
-const getPageRequests = observePageRequests(getState);
+const { getPageRequests, clearPageRequests } = observePageRequests(getState);
 
 const FEED_ALARM = 'proxypilot:subscriptions';
-const inFlight = new Set();
+const inFlight = new Map();
 
 async function syncAlarm(state) {
   if (!chrome.alarms) return;
-  const active = state.subscriptions.some(item => item.enabled && item.interval);
+  const active = state.enabled && state.subscriptions.some(item => item.enabled && item.interval);
   const alarm = await chrome.alarms.get(FEED_ALARM);
   if (active && !alarm) await chrome.alarms.create(FEED_ALARM, { delayInMinutes: 1, periodInMinutes: 15 });
   if (!active && alarm) await chrome.alarms.clear(FEED_ALARM);
 }
 
 function activeFeed(state, id) {
+  if (!state.enabled) throw new Error('请先开启 ProxyPilot');
   const feed = state.subscriptions.find(item => item.id === id);
   if (!feed?.enabled) throw new Error('订阅已暂停或已删除');
   return feed;
@@ -370,7 +392,8 @@ async function applySubscription(state, feed, plan) {
 
 async function checkSubscription(id, scheduled = false) {
   if (inFlight.has(id)) throw new Error('正在检查该订阅');
-  inFlight.add(id);
+  const controller = new AbortController();
+  inFlight.set(id, controller);
   let original;
   try {
     await writes;
@@ -378,8 +401,9 @@ async function checkSubscription(id, scheduled = false) {
     if (scheduled && !dueForCheck(original)) return;
     // Keep the network wait outside the write queue. A proxy authentication
     // event for this download can itself need the queue.
-    const items = await downloadRules(original.url);
+    const items = await downloadRules(original.url, controller.signal);
     return await enqueue(async () => {
+      controller.signal.throwIfAborted();
       const state = await getState();
       const feed = activeFeed(state, id);
       if (JSON.stringify(feed) !== JSON.stringify(original)) throw new Error('订阅已修改，请重新检查');
@@ -396,13 +420,15 @@ async function checkSubscription(id, scheduled = false) {
   } catch (error) {
     const reason = error.name === 'TimeoutError' ? '订阅下载超时' : error.message;
     if (original) await enqueue(async () => {
+      if (controller.signal.aborted) return;
       const state = await getState();
       const current = state.subscriptions.find(item => item.id === id);
       if (JSON.stringify(current) !== JSON.stringify(original)) return;
       const updated = { ...current, check: { time: Date.now(), error: reason } };
       await commitState(withFeed(state, updated), { preferencesOnly: true });
     });
-    throw new Error(reason);
+    if (controller.signal.aborted && scheduled) return;
+    throw new Error(controller.signal.aborted ? 'ProxyPilot 已关闭，订阅检查已取消' : reason);
   } finally {
     inFlight.delete(id);
   }
@@ -415,6 +441,7 @@ function dueForCheck(feed) {
 chrome.alarms?.onAlarm.addListener(async alarm => {
   if (alarm.name !== FEED_ALARM) return;
   const state = await getState();
+  if (!state.enabled) return;
   for (const feed of state.subscriptions) {
     if (!dueForCheck(feed) || inFlight.has(feed.id)) continue;
     await checkSubscription(feed.id, true).catch(error => console.warn(error.message));
@@ -424,6 +451,7 @@ chrome.alarms?.onAlarm.addListener(async alarm => {
 chrome.proxy.settings.onChange?.addListener(async () => {
   await writes;
   const state = await getState();
+  if (!state.enabled) return;
   const status = await getProxyControlStatus();
   if (state !== cachedState) return;
   const effective = stateIsEffective(state, status);
@@ -447,8 +475,8 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   await updateBadgeForTab(tabId, changeInfo.url || tab?.url, state);
 });
 
-chrome.proxy.onProxyError.addListener((details) => {
-  appendError(details).catch(console.error);
+chrome.proxy.onProxyError.addListener(async (details) => {
+  if ((await getState()).enabled) await appendError(details).catch(console.error);
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
@@ -472,8 +500,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     .catch(err => appendError({ error: '快捷切换失败', details: err.message }));
 });
 
-async function quickResourceBatch(message) {
-  const state = await getState();
+async function quickResourceBatch(message, state) {
   if (message.expectedMode && message.expectedMode !== state.mode) {
     throw new Error('工作模式已变化，请重新操作');
   }
@@ -572,8 +599,9 @@ async function quickResourceBatch(message) {
 }
 
 async function quickSiteAction(message) {
-  if (Array.isArray(message.resourceHosts)) return quickResourceBatch(message);
   const state = await getState();
+  if (!state.enabled) throw new Error('请先开启 ProxyPilot');
+  if (Array.isArray(message.resourceHosts)) return quickResourceBatch(message, state);
   const { operation, targetHost, matchType, action, tabId, tabUrl } = message;
   if (message.expectedMode && message.expectedMode !== state.mode) throw new Error('工作模式已变化，请重新操作');
   if (state.mode === MODES.SYSTEM && operation !== 'remove' && !message.expectedMode) {
@@ -634,7 +662,7 @@ async function quickSiteAction(message) {
 if (chrome.webRequest?.onAuthRequired) {
   chrome.webRequest.onAuthRequired.addListener(
     (details, asyncCallback) => {
-      if (!details.isProxy) {
+      if (!details.isProxy || cachedState?.enabled === false) {
         asyncCallback({});
         return;
       }
@@ -653,10 +681,11 @@ if (chrome.webRequest?.onAuthRequired) {
 
       enqueue(async () => {
         const [state, control] = await Promise.all([getState(), getProxyControlStatus()]);
+        if (!stateIsEffective(state, control)) return {};
         const challengerHost = canonicalHost(details.challenger?.host);
         const challengerPort = Number(details.challenger?.port || 0);
         const matched = evaluateUrl(state, details.url).proxy;
-        if (!stateIsEffective(state, control) || !matched?.username || matched.scheme.startsWith('socks') ||
+        if (!matched?.username || matched.scheme.startsWith('socks') ||
             matched.host !== challengerHost || matched.port !== challengerPort) return {};
         await chrome.storage.session.set({ [authEndpoint(matched)]: await identityDigest(matched) });
         return { authCredentials: { username: matched.username, password: matched.password || '' } };
@@ -681,10 +710,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const activeTab = tabs[0]
           ? { id: tabs[0].id, url: tabs[0].url || '', title: tabs[0].title || '' }
           : null;
-        const evaluation = activeTab ? evaluateUrl(state, activeTab.url) : null;
+        const evaluation = state.enabled && activeTab ? evaluateUrl(state, activeTab.url) : null;
         proxyControl.effective = stateIsEffective(state, proxyControl);
         if (routingError) proxyControl.error = routingError;
-        const pageRequests = message.includeRequests ? await getPageRequests(activeTab) : undefined;
+        const pageRequests = state.enabled && message.includeRequests ? await getPageRequests(activeTab) : undefined;
         const history = message.includeHistory ? (await loadHistory()).map(({ id, title, detail, timestamp, patch, oversized }) =>
           ({ id, title, detail, timestamp, oversized, undone: !patch && !oversized })) : undefined;
         sendResponse({ ok: true, state, proxyControl, errors, activeTab, evaluation, pageRequests, history });
@@ -693,8 +722,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
       case 'SAVE_STATE': {
         sendResponse(await enqueue(async () => {
-          await getState();
-          return commitState(parseConfig(message.state), { change: { type: message.reset ? 'RESET' : 'SAVE_STATE' } });
+          // Imports and resets replace configuration, keeping the local power switch.
+          const { enabled } = await getState();
+          const next = parseConfig(message.state);
+          return commitState({ ...next, enabled }, { change: { type: message.reset ? 'RESET' : 'SAVE_STATE' } });
         }));
         return;
       }
@@ -704,6 +735,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           const state = await getState();
           const change = message.change;
           let next = changeConfig(state, change);
+          if (change.type === 'SET_ENABLED') return commitState(next);
           if (change.type !== 'DELETE_SUBSCRIPTION') next = preserveLocalEdits(state, next);
           const preferencesOnly = message.change.type === 'SET_PREFERENCES';
           const saved = await commitState(preferencesOnly ? next : parseConfig(next, state.bypassList), { preferencesOnly, change });

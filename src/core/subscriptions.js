@@ -10,9 +10,11 @@ export function parseFeed(data) {
   return parseRuleImport(data);
 }
 
-export async function downloadRules(url) {
+export async function downloadRules(url, signal) {
+  const timeout = AbortSignal.timeout(15000);
   const response = await fetch(url, {
-    credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(15000),
+    credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer',
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (!response.ok) throw new Error(`订阅下载失败 · HTTP ${response.status}`);
   if (!response.body) throw new Error('订阅内容为空');

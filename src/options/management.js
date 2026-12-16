@@ -152,12 +152,16 @@ export function setupManagement({ persist, send, refresh, notify, viewGroup, bul
     }
   }
 
+  function updateFeedButton() {
+    $('saveFeed').textContent = currentState.enabled && editingFeed?.enabled !== false ? '保存并检查' : '保存修改';
+  }
+
   function resetFeed() {
     editingFeed = null;
     $('feedForm').reset();
     $('feedGroup').value = '';
     $('feedTitle').textContent = '添加订阅';
-    $('saveFeed').textContent = '保存并检查';
+    updateFeedButton();
     $('cancelFeed').classList.add('hidden');
     $('feedError').classList.add('hidden');
     $('feedAuto').disabled = false;
@@ -172,7 +176,7 @@ export function setupManagement({ persist, send, refresh, notify, viewGroup, bul
     $('feedAuto').disabled = !feed.interval;
     $('feedAuto').checked = feed.autoApply;
     $('feedTitle').textContent = '编辑订阅';
-    $('saveFeed').textContent = feed.enabled ? '保存并检查' : '保存修改';
+    updateFeedButton();
     $('cancelFeed').classList.remove('hidden');
     $('feedError').classList.add('hidden');
     $('feedName').focus();
@@ -223,7 +227,7 @@ export function setupManagement({ persist, send, refresh, notify, viewGroup, bul
     $('saveFeed').disabled = false;
     if (!result) return;
     resetFeed();
-    if (feed.enabled) await checkFeed(feed);
+    if (result.state.enabled && feed.enabled) await checkFeed(feed);
   });
   $('closeFeedPreview').addEventListener('click', () => $('feedPreview').close());
   $('feedPreview').addEventListener('close', () => { preview = null; });
@@ -243,6 +247,8 @@ export function setupManagement({ persist, send, refresh, notify, viewGroup, bul
 
   function renderFeeds(state) {
     currentState = state;
+    updateFeedButton();
+    if (!state.enabled && $('feedPreview').open) $('feedPreview').close();
     groupOptions($('feedGroup'), state.groups, null, true);
     const container = $('feedList');
     container.replaceChildren();
@@ -266,7 +272,7 @@ export function setupManagement({ persist, send, refresh, notify, viewGroup, bul
       }
       if (feed.updatedAt) info.append(line(`上次应用 ${new Date(feed.updatedAt).toLocaleString()}`));
       const checkButton = button(checking === feed.id ? '检查中…' : '检查更新', () => checkFeed(feed), 'btn-primary');
-      checkButton.disabled = !feed.enabled || Boolean(checking);
+      checkButton.disabled = !state.enabled || !feed.enabled || Boolean(checking);
       actions.append(checkButton, button('编辑', () => editFeed(feed)), button(feed.enabled ? '暂停' : '恢复', () =>
         persist({ type: 'SAVE_SUBSCRIPTION', original: feed, feed: { ...feed, enabled: !feed.enabled } }, '订阅已更新')));
       if (feed.excluded.length) actions.append(button(`重置排除项 (${feed.excluded.length})`, () => {

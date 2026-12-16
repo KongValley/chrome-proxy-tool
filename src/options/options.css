@@ -722,7 +722,6 @@ dialog.modal::backdrop {
 .record:last-child { padding-bottom: 0; }
 .record + .record { border-top: 1px solid var(--border); }
 .record-info { flex: 1 1 210px; min-width: 0; }
-.switch:has(:focus-visible) { outline: 2px solid var(--primary); outline-offset: 3px; border-radius: 999px; }
 .record .toolbar-right { justify-content: flex-end; max-width: 65%; }
 .record .select { font-size: 12px; min-height: 28px; padding-block: 4px; }
 .feed-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 10px; }

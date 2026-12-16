@@ -47,6 +47,22 @@ body {
   gap: 4px;
 }
 
+.master-switch {
+  margin-left: 5px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+}
+
+body:has(#disabledPanel:not(.hidden)) {
+  min-height: 0;
+}
+
+#resumeHint {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
 .error-banner-body {
   display: flex;
   align-items: center;

@@ -95,7 +95,7 @@ async function localEndpoint(t, label, hits) {
   return server.address().port;
 }
 
-async function launch(profile = '', enableBfcache = false) {
+async function launch(profile = '', enableBfcache = false, extraArgs = []) {
   const ext = process.cwd();
   const context = await chromium.launchPersistentContext(profile, {
     channel: 'chromium',
@@ -106,6 +106,7 @@ async function launch(profile = '', enableBfcache = false) {
       `--disable-extensions-except=${ext}`, `--load-extension=${ext}`,
       '--disable-background-networking',
       '--host-resolver-rules=MAP *.test 127.0.0.1,MAP * ~NOTFOUND,EXCLUDE 127.0.0.1',
+      ...extraArgs,
     ],
   });
   context.setDefaultTimeout(6000);
@@ -149,6 +150,59 @@ test('committed documents survive BFCache and cancelled navigation and isolate i
   await probe.goto(base + '/frames');
   assert.deepEqual(Object.keys((await resources()).origins).sort(), [`http://child-img.test:${port}`, `http://frame.test:${port}`]);
   assert.deepEqual(errors, []);
+});
+
+test('master switch releases Chrome proxy control, survives restart and restores routing', async t => {
+  const profile = mkdtempSync(join(tmpdir(), 'proxypilot-switch-'));
+  const fallbackPort = await localEndpoint(t, 'browser', []);
+  const proxyPort = await localEndpoint(t, 'proxy', []);
+  const openBrowser = () => launch(profile, false, [`--proxy-server=127.0.0.1:${fallbackPort}`]);
+  let browser = await openBrowser();
+  t.after(async () => {
+    await browser.context.close();
+    rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const { context, page, send } = browser;
+  const { state } = await browser.status();
+  state.mode = 'global';
+  state.proxies[0].port = proxyPort;
+  assert.ok((await send({ type: 'SAVE_STATE', state })).ok);
+  const probe = await context.newPage();
+  const url = 'http://switch.test/';
+  await probe.goto(url);
+  assert.equal(await probe.locator('body').innerText(), 'proxy');
+
+  const popupOpened = context.waitForEvent('page');
+  await page.evaluate(() => chrome.tabs.create({ active: false, url: 'src/popup/popup.html' }));
+  const popup = await popupOpened;
+  await popup.locator('#masterSwitch:enabled:checked').waitFor();
+  await popup.getByRole('switch', { name: 'ProxyPilot 总开关' }).uncheck();
+  await popup.locator('#disabledPanel').waitFor();
+  await page.locator('#disabledHint').waitFor();
+  assert.equal(await page.locator('#masterSwitch').isChecked(), false);
+  assert.equal(await page.locator('#globalConflictAlert').isVisible(), false);
+  assert.equal(await popup.locator('#siteCard').isVisible(), false);
+  const off = await browser.status();
+  assert.equal(off.state.enabled, false);
+  assert.equal(off.proxyControl.effective, false);
+  assert.equal(off.proxyControl.levelOfControl, 'controllable_by_this_extension');
+  assert.equal(await page.evaluate(tabId => chrome.action.getBadgeText({ tabId }), off.activeTab.id), '关');
+  await probe.goto(url + 'disabled');
+  assert.equal(await probe.locator('body').innerText(), 'browser');
+  assert.deepEqual(browser.errors, []);
+  await context.close();
+
+  browser = await openBrowser();
+  await browser.page.locator('#disabledHint').waitFor();
+  assert.equal((await browser.status()).proxyControl.levelOfControl, 'controllable_by_this_extension');
+  await browser.page.getByRole('switch', { name: 'ProxyPilot 总开关' }).check();
+  await browser.page.locator('#disabledHint').waitFor({ state: 'hidden' });
+  const resumed = await browser.status();
+  assert.equal(resumed.state.mode, 'global');
+  assert.equal(resumed.proxyControl.effective, true);
+  await browser.page.goto(url + 'resumed');
+  assert.equal(await browser.page.locator('body').innerText(), 'proxy');
+  assert.deepEqual(browser.errors, []);
 });
 
 test('popup lists page resources and routes only the chosen image host', async t => {

@@ -53,6 +53,7 @@ export function createDefaultState() {
   const defaultProxyId = 'proxy_local_default';
   return {
     version: SCHEMA_VERSION,
+    enabled: true,
     mode: MODES.AUTO,
     autoDefaultAction: RULE_ACTIONS.DIRECT,
     activeProxyId: defaultProxyId,
@@ -216,6 +217,7 @@ export function normalizeState(raw) {
 
   return {
     version: SCHEMA_VERSION,
+    enabled: raw.enabled !== false,
     mode,
     autoDefaultAction,
     activeProxyId,
