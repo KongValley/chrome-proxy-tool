@@ -1,5 +1,5 @@
 import { generateId } from './defaults.js';
-import { ruleKey } from './config.js';
+import { equalConfig as equal, normalizeRuleKey, ruleKey } from './config.js';
 
 const titles = {
   SET_MODE: '切换工作模式', SET_DEFAULT_ACTION: '修改默认分流策略', SET_ACTIVE_PROXY: '切换默认节点',
@@ -13,13 +13,6 @@ const titles = {
   SAVE_STATE: '导入完整配置', RESET: '恢复默认设置',
 };
 
-// chrome.storage may deserialize object keys in a different order.
-function equal(a, b) {
-  if (a === b) return true;
-  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
-  const keys = Object.keys(a);
-  return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && equal(a[key], b[key]));
-}
 const collections = ['rules', 'proxies', 'subscriptions'];
 const fields = ['mode', 'activeProxyId', 'autoDefaultAction'];
 const valueLists = ['groups', 'pausedGroups', 'bypassList'];
@@ -128,7 +121,7 @@ function restoreList(current, patch, key) {
     const targets = new Set(patch.before.map(row => ruleKey(row.item)));
     const peers = current.filter(item => !affected.has(item.id) && targets.has(ruleKey(item)))
       .map(item => [item.id, ruleKey(item)]);
-    check(equal(peers, patch.peers));
+    check(equal(peers, patch.peers.map(([id, key]) => [id, normalizeRuleKey(key)])));
   }
   const actual = current.filter(item => affected.has(item.id));
   const comparable = key === 'subscriptions' ? actual.map(feed => ({ ...feed, check: null })) : actual;
@@ -163,10 +156,43 @@ function restoreList(current, patch, key) {
   return restored.concat(insertions.get(null) || []);
 }
 
-export function undoEntry(current, entry) {
+// Removing a newly added rule would strand later moves, including moves of
+// another rule that used it as the insertion point. History is newest first.
+function checkAddedRules(patch, laterEntries) {
+  const original = new Set(patch.before.map(row => row.item.id));
+  const added = new Set(patch.after.map(row => row.item.id).filter(id => !original.has(id)));
+  if (!added.size) return;
+  for (const entry of laterEntries) {
+    const rules = entry.patch?.rules;
+    if (!rules) continue;
+    const after = new Map(rules.after.map(row => [row.item.id, row.anchor]));
+    for (const { item, anchor } of rules.before) {
+      check(!added.has(item.id));
+      const nextAnchor = after.get(item.id);
+      if (anchor !== nextAnchor) check(!added.has(anchor) && !added.has(nextAnchor));
+    }
+    check(!rules.peers?.some(([id]) => added.has(id)));
+  }
+}
+
+export function historySummary(state, history) {
+  // Older versions allowed undoing an addition after a move. A missing rule
+  // is recoverable only if a newer, still active entry can restore it.
+  const recoverable = new Set(state.rules.map(rule => rule.id));
+  return history.map(({ id, title, detail, timestamp, patch, oversized }) => {
+    const expired = patch?.rules?.after.some(row => !recoverable.has(row.item.id));
+    if (!expired && patch?.rules) {
+      for (const row of patch.rules.before) recoverable.add(row.item.id);
+    }
+    return { id, title, detail, timestamp, oversized, expired, undone: !patch && !oversized };
+  });
+}
+
+export function undoEntry(current, entry, laterEntries = []) {
   if (!entry?.patch) throw new Error('该操作已撤销或记录已过期');
   const next = { ...current, settings: { ...current.settings } };
   const { patch } = entry;
+  if (patch.rules) checkAddedRules(patch.rules, laterEntries);
   for (const key of fields) {
     if (!patch[key]) continue;
     check(equal(current[key], patch[key].after));

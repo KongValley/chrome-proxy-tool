@@ -205,6 +205,41 @@ test('master switch releases Chrome proxy control, survives restart and restores
   assert.deepEqual(browser.errors, []);
 });
 
+test('only requests started in the current enabled period count after switching back on', async t => {
+  let started;
+  const pending = new Promise(resolve => { started = resolve; });
+  const server = http.createServer((req, res) => {
+    if (req.url === '/slow') return started(res);
+    res.writeHead(req.url === '/missing' ? 404 : 200, { 'Content-Type': 'text/html' });
+    res.end('<body>test</body>');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const { context, send, errors } = await launch('', false, ['--no-proxy-server']);
+  t.after(() => context.close());
+  const toggle = enabled => send({ type: 'CHANGE_CONFIG', change: { type: 'SET_ENABLED', enabled } });
+  const probe = await context.newPage();
+  const port = server.address().port;
+  assert.ok((await toggle(false)).ok);
+  await probe.goto(`http://site.test:${port}/`);
+  await probe.evaluate(port => {
+    window.offRequest = fetch(`http://off.test:${port}/slow`, { mode: 'no-cors' }).then(() => {});
+  }, port);
+  const response = await pending;
+  assert.ok((await toggle(true)).ok);
+  response.writeHead(404);
+  response.end();
+  await probe.evaluate(async port => {
+    await window.offRequest;
+    await fetch(`http://on.test:${port}/missing`, { mode: 'no-cors' });
+  }, port);
+  const { pageRequests } = await send({ type: 'GET_STATUS', includeRequests: true });
+  assert.deepEqual(Object.keys(pageRequests.origins), [`http://on.test:${port}`]);
+  assert.equal(pageRequests.origins[`http://on.test:${port}`].failed, 1);
+  assert.deepEqual(errors, []);
+});
+
 test('popup lists page resources and routes only the chosen image host', async t => {
   const hits = [];
   const port = await localEndpoint(t, 'direct', hits);
@@ -435,7 +470,7 @@ test('group controls, shadowed JSON preview, tester priority and history work to
 });
 
 test('subscription preview and refresh preserve overrides and survive bad JSON', async t => {
-  let payload = ['one.test', 'two.test'];
+  let payload = [{ pattern: 'one.test', note: ' 常用网站 · 资料 ' }, 'two.test'];
   const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(payload ? JSON.stringify(payload) : 'invalid json');
@@ -455,6 +490,7 @@ test('subscription preview and refresh preserve overrides and survive bad JSON',
   await page.waitForSelector('#feedPreview', { state: 'hidden' });
   const first = (await status()).state;
   assert.equal(first.rules.length, 2);
+  assert.equal(first.rules[0].note, '常用网站 · 资料');
   assert.ok(await page.evaluate(() => chrome.alarms.get('proxypilot:subscriptions')));
   const local = await send({ type: 'QUICK_SITE_ACTION', action: 'direct', targetHost: 'one.test', matchType: 'domain' });
   assert.ok(local.ok, local.error);
@@ -469,6 +505,10 @@ test('subscription preview and refresh preserve overrides and survive bad JSON',
   await page.getByText('检查更新', { exact: true }).click();
   await page.waitForSelector('#feedList .form-error');
   assert.deepEqual((await status()).state.rules, second.rules);
+  // Leave the UI open with the original field order while the worker restarts.
+  const client = await context.newCDPSession(page);
+  await client.send('ServiceWorker.enable');
+  await client.send('ServiceWorker.stopAllWorkers');
   await page.getByText('暂停', { exact: true }).click();
   await page.waitForSelector('#feedList:has-text("已暂停")');
   assert.equal(await page.evaluate(() => chrome.alarms.get('proxypilot:subscriptions')), undefined);

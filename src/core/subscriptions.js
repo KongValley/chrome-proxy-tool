@@ -1,5 +1,5 @@
 import { generateId } from './defaults.js';
-import { parseRuleImport, ruleKey } from './config.js';
+import { normalizeRuleKey, parseRuleImport, ruleKey } from './config.js';
 import { auditRules } from './audit.js';
 
 const maxBytes = 2 * 1024 * 1024;
@@ -68,7 +68,8 @@ export function preserveLocalEdits(state, next) {
 
 export function planSubscription(state, feed, items) {
   const owned = new Map();
-  const local = new Set(feed.excluded);
+  // Older subscriptions stored the original casing in exclusion keys.
+  const local = new Set(feed.excluded.map(normalizeRuleKey));
   for (const rule of state.rules) {
     if (rule.subscriptionId === feed.id) owned.set(ruleKey(rule), rule);
     else local.add(ruleKey(rule));

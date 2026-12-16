@@ -32,7 +32,7 @@ import {
 import { buildChromeProxyConfig, generatePacScript } from '../src/core/pac.js';
 import { changeConfig, deletionImpact, editChange, parseConfig, parseRuleImport, planImport } from '../src/core/config.js';
 import { auditRules } from '../src/core/audit.js';
-import { historyEntry, undoEntry } from '../src/core/history.js';
+import { historyEntry, historySummary, undoEntry } from '../src/core/history.js';
 import { parseFeed, planSubscription, preserveLocalEdits } from '../src/core/subscriptions.js';
 
 function runPac(state, url) {
@@ -453,6 +453,26 @@ test('rule audit distinguishes full coverage, duplicates, partial bypass and dis
   assert.equal(auditRules(moved).has(api), false);
 });
 
+test('suffix audit preserves first-match priority across other rule types and paused groups', () => {
+  const state = normalizeState({ groups: ['暂停'], pausedGroups: ['暂停'], rules: [
+    { type: 'wildcard', pattern: '*.test', group: '暂停' },
+    { type: 'wildcard', pattern: '*.example.test', enabled: false },
+    { type: 'regex', pattern: '^api[.]example[.]test$' },
+    { type: 'wildcard', pattern: 'img-??.example.test' },
+    { type: 'wildcard', pattern: '*.EXAMPLE.test' },
+    { type: 'domain', pattern: 'example.test' },
+    { type: 'exact', pattern: 'api.example.test' },
+    { type: 'exact', pattern: 'img-ab.example.test' },
+    { type: 'domain', pattern: 'sub.example.test' },
+    { type: 'wildcard', pattern: '*.deep.sub.example.test' },
+    { type: 'wildcard', pattern: '*.example.test' },
+  ] });
+  const issues = auditRules(state);
+  assert.deepEqual(state.rules.map(rule => state.rules.indexOf(issues.get(rule)?.blocker)),
+    [-1, -1, -1, -1, -1, -1, 2, 3, 4, 4, 4]);
+  assert.equal(issues.get(state.rules[10]).kind, 'duplicate');
+});
+
 test('groups survive old imports, pause independently of rule switches and preserve PAC priority', () => {
   const legacy = JSON.parse(fs.readFileSync('proxypilot-common-sites.json', 'utf8'));
   const old = parseConfig(legacy);
@@ -502,6 +522,48 @@ test('history restores batch priority and original actions without overwriting u
   const grouped = { ...state, groups: ['工作'] };
   const unrelated = { ...grouped, groups: ['工作', '娱乐'] };
   assert.deepEqual(undoEntry(unrelated, historyEntry(state, grouped, { type: 'CREATE_GROUP' })).groups, ['娱乐']);
+});
+
+test('history hides orphaned moves but keeps moves recoverable through a later deletion', () => {
+  const state = normalizeState({ rules: [{ pattern: 'one.test' }, { pattern: 'two.test' }] });
+  const id = state.rules[0].id;
+  const move = { type: 'MOVE_RULE', id, delta: 1 };
+  const moved = changeConfig(state, move);
+  const deleted = changeConfig(moved, { type: 'DELETE_RULE', id });
+  const entry = historyEntry(state, moved, move);
+  const removal = historyEntry(moved, deleted, { type: 'DELETE_RULE' });
+  assert.equal(historySummary(deleted, [entry])[0].expired, true);
+  assert.equal(historySummary(deleted, [removal, entry])[1].expired, false);
+});
+
+test('subscription wildcard exclusions preserve old keys and match casing without folding regex syntax', () => {
+  const state = normalizeState({ subscriptions: [{
+    id: 's', name: '测试', url: 'https://feed.test/', excluded: ['wildcard|*.Old.Test', 'regex|\\D'],
+  }], rules: [{ type: 'wildcard', pattern: '*.New.Test', subscriptionId: 's' }] });
+  const local = preserveLocalEdits(state, { ...state, rules: [] });
+  const items = parseFeed([
+    { type: 'wildcard', pattern: '*.old.test' },
+    { type: 'wildcard', pattern: '*.NEW.TEST' },
+    { type: 'regex', pattern: '\\d' },
+  ]);
+  const plan = planSubscription(local, local.subscriptions[0], items);
+  assert.equal(plan.counts.skipped, 2);
+  assert.deepEqual(plan.rules.map(rule => rule.pattern), ['\\d']);
+  assert.equal(planImport(state.rules, [items[1]]).duplicates, 1);
+});
+
+test('subscription status refreshes keep edits valid and real configuration conflicts still fail', () => {
+  const state = normalizeState({ subscriptions: [{ id: 's', name: '原名', url: 'https://feed.test/',
+    check: { time: 2, pending: true } }] });
+  const [feed] = state.subscriptions;
+  const original = { ...feed, check: { pending: false, time: 1 } };
+  const change = { type: 'SAVE_SUBSCRIPTION', original, feed: { ...original, name: '新名' } };
+  const updated = changeConfig(state, change);
+  assert.deepEqual(updated.subscriptions[0].check, feed.check);
+  assert.throws(() => changeConfig(updated, change), /已变更/);
+  const remove = { type: 'DELETE_SUBSCRIPTION', id: feed.id, original };
+  assert.throws(() => changeConfig(updated, remove), /已变化/);
+  assert.equal(changeConfig(state, remove).subscriptions.length, 0);
 });
 
 test('subscription merging tracks local edits, deletions, source removals and missing node warnings', () => {

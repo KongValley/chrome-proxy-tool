@@ -450,7 +450,7 @@ async function loadInitialStatus() {
   currentState = res.state;
   currentTab = res.activeTab;
   currentEval = res.evaluation;
-  latestOperation = res.history?.find(entry => !entry.undone);
+  latestOperation = res.history?.find(entry => !entry.undone && !entry.expired);
   if (latestOperation) {
     els.btnHistory.textContent = `最近 · ${latestOperation.title}`;
     els.btnUndo.classList.toggle('hidden', Boolean(latestOperation.oversized));

@@ -6,6 +6,21 @@ function requireValid(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+// Chrome storage may deserialize object keys in a different order.
+export function equalConfig(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && equalConfig(a[key], b[key]));
+}
+
+function sameSubscription(current, original) {
+  if (!current || !original) return current === original;
+  // A background check can refresh the status while the edit form is open.
+  return equalConfig({ ...current, check: null }, { ...original, check: null });
+}
+
 function validateBypass(entries, existing) {
   requireValid(Array.isArray(entries), '直连白名单格式错误');
   const retained = new Set(existing);
@@ -162,11 +177,12 @@ export function parseRuleImport(raw) {
     const pattern = normalizePattern(item.pattern, type);
     const check = validateRule({ type, pattern, action });
     requireValid(check.valid, `${label}：${check.error}`);
-    const group = item.group ?? commonGroup(item.note);
+    const note = item.note?.trim() ?? '';
+    const group = item.group ?? commonGroup(note);
     return {
       type, pattern, action, enabled, ...(group || item.group === '' ? { group } : {}),
       proxyId: action === RULE_ACTIONS.PROXY ? item.proxyId?.trim() || null : null,
-      note: item.note?.trim() ?? '',
+      note,
     };
   });
 }
@@ -177,8 +193,12 @@ export function commonGroup(note) {
   return isGroupName(name) ? name : '';
 }
 
+export function normalizeRuleKey(key) {
+  return key.startsWith('wildcard|') ? key.toLowerCase() : key;
+}
+
 export function ruleKey(rule) {
-  return `${rule.type}|${rule.pattern}`;
+  return normalizeRuleKey(`${rule.type}|${rule.pattern}`);
 }
 
 export function planImport(existing, incoming) {
@@ -304,7 +324,7 @@ export function changeConfig(state, change) {
     case 'SAVE_SUBSCRIPTION': {
       const feed = change.feed;
       const current = state.subscriptions.find(item => item.id === feed.id);
-      requireValid(JSON.stringify(current ?? null) === JSON.stringify(change.original), '订阅已变更，请重新编辑');
+      requireValid(sameSubscription(current ?? null, change.original), '订阅已变更，请重新编辑');
       const updated = {
         ...feed, excluded: current?.excluded || [], updatedAt: current?.updatedAt || 0,
         check: current?.url === feed.url ? current.check : null,
@@ -321,7 +341,7 @@ export function changeConfig(state, change) {
     case 'DELETE_SUBSCRIPTION': {
       const current = state.subscriptions.find(item => item.id === change.id);
       requireValid(current, '订阅已删除');
-      if (change.original) requireValid(JSON.stringify(current) === JSON.stringify(change.original),
+      if (change.original) requireValid(sameSubscription(current, change.original),
         '订阅已变化，请重新核对');
       if (change.removeRules) {
         const matching = rules.filter(rule => rule.subscriptionId === change.id).map(rule => rule.id);

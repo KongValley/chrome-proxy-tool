@@ -8,7 +8,7 @@ import {
   generateId,
   routingRules,
 } from '../core/defaults.js';
-import { changeConfig, deletionImpact, editChange, parseConfig, parseRuleImport, planImport, validateProxyDependencies } from '../core/config.js';
+import { changeConfig, deletionImpact, editChange, equalConfig, parseConfig, parseRuleImport, planImport, validateProxyDependencies } from '../core/config.js';
 import { parseBypass } from '../core/hosts.js';
 import { HISTORY_KEY, STORAGE_KEY } from '../core/storage.js';
 import { auditRules } from '../core/audit.js';
@@ -796,10 +796,17 @@ async function refreshDiagnostics() {
   if (request !== refreshId) return;
   if (typeof res.state.enabled !== 'boolean') throw new Error('请在 chrome://extensions/ 重新加载 ProxyPilot');
   if (!state) $('masterSwitch').disabled = false;
-  state = res.state;
-  if (!state.groups || !state.subscriptions || !state.pausedGroups) throw new Error('请在 chrome://extensions/ 重新加载 ProxyPilot');
+  const next = res.state;
+  if (!next.groups || !next.subscriptions || !next.pausedGroups) throw new Error('请在 chrome://extensions/ 重新加载 ProxyPilot');
+  // Audit results and blockers refer to the rule objects from the last refresh.
+  if (state && equalConfig(state.pausedGroups, next.pausedGroups) && equalConfig(state.bypassList, next.bypassList) &&
+      equalConfig(state.proxies.map(proxy => proxy.id), next.proxies.map(proxy => proxy.id)) && equalConfig(state.rules, next.rules)) {
+    next.rules = state.rules;
+  } else {
+    audit = auditRules(next);
+  }
+  state = next;
   operations = res.history || [];
-  audit = auditRules(state);
   proxyControl = res.proxyControl;
   errorLogs = res.errors || [];
   renderAll();

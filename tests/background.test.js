@@ -501,6 +501,21 @@ test('undo validates subsequent operations, rolls back failed writes and retains
   assert.deepEqual((await read()).history, []);
 });
 
+test('undoing an addition requires undoing later dependent moves first', async t => {
+  const { change, send } = await setup(t);
+  const add = targetHost => send({ type: 'QUICK_SITE_ACTION', action: 'proxy', targetHost });
+  const undo = result => send({ type: 'UNDO', id: result.undoId });
+  const first = await add('first.test');
+  const second = await add('second.test');
+  const moved = await change({ type: 'MOVE_RULE', id: second.state.rules[0].id, delta: 1 });
+  assert.match((await undo(second)).error, /先撤销/);
+  assert.match((await undo(first)).error, /先撤销/);
+  const independent = await add('third.test');
+  assert.ok((await undo(moved)).ok);
+  assert.ok((await undo(second)).ok);
+  assert.deepEqual((await undo(independent)).state.rules, first.state.rules);
+});
+
 test('scheduled subscriptions apply changes once, protect exceptions and reject stale previews', async t => {
   const { change, send, alarms, alarmHandler } = await setup(t);
   const saved = { id: 'a', name: '站点', url: 'https://feed.test/sites', interval: 1, group: '', enabled: true, autoApply: true };

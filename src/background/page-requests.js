@@ -17,7 +17,7 @@ export function observePageRequests(getState) {
   const session = chrome.storage.session;
   const budget = Math.min(CACHE_BUDGET, (session.QUOTA_BYTES ?? 10485760) / 4);
   const pages = new Map();
-  const responseErrors = new Map();
+  const navigations = new Map();
   const dirty = new Set();
   const removed = new Set();
   let timer;
@@ -67,7 +67,7 @@ export function observePageRequests(getState) {
   function clearPageRequests() {
     return enqueue(async () => {
       clearTimeout(timer);
-      responseErrors.clear();
+      navigations.clear();
       for (const page of pages.values()) discard(page);
       await flush();
     }, { cleanup: true });
@@ -162,11 +162,25 @@ export function observePageRequests(getState) {
     const sourceDocument = type === 'sub_frame' ? parentDocumentId : documentId;
     if (!sourceDocument) return;
     let page = owner(tabId, sourceFrame, sourceDocument);
-    if (!page) {
+    if (!page && !finished) {
       await recoverFrames(tabId);
       page = owner(tabId, sourceFrame, sourceDocument);
     }
     if (!page) return;
+    // Match completions to starts in this document. The session cache survives
+    // worker sleep and is cleared when the extension is switched off.
+    if (type !== 'main_frame') {
+      const { requestId } = details;
+      if (finished) {
+        if (!page.pending?.[requestId]) return;
+        delete page.pending[requestId];
+      } else {
+        page.pending ??= {};
+        page.pending[requestId] = true;
+      }
+      scheduleSave(page);
+      if (error === 'net::ERR_ABORTED') return;
+    }
     const { origin, hostname, protocol } = new URL(url);
     const host = canonicalHost(hostname);
     if (!host || /[*,]|^\./.test(hostname)) return;
@@ -225,20 +239,19 @@ export function observePageRequests(getState) {
   chrome.webRequest.onHeadersReceived?.addListener(({ tabId, url, requestId, statusCode }) => {
     if (tabId < 0) return;
     enqueue(() => {
-      if (statusCode < 400) {
-        responseErrors.delete(tabId);
-        return;
-      }
-      responseErrors.set(tabId, { requestId, statusCode, origin: new URL(url).origin });
+      const navigation = navigations.get(tabId);
+      if (navigation?.requestId !== requestId) return;
+      navigation.statusCode = statusCode;
+      navigation.origin = new URL(url).origin;
     });
   }, { ...filter, types: ['main_frame'] });
   chrome.webNavigation.onCommitted.addListener(details => {
     enqueue(() => {
-      const failure = details.frameId === 0 && responseErrors.get(details.tabId);
-      if (failure) responseErrors.delete(details.tabId);
+      const navigation = details.frameId === 0 && navigations.get(details.tabId);
+      if (navigation) navigations.delete(details.tabId);
       commit(details);
-      if (failure && new URL(details.url).origin === failure.origin) {
-        return record({ ...details, type: 'main_frame', statusCode: failure.statusCode }, true);
+      if (navigation?.statusCode >= 400 && new URL(details.url).origin === navigation.origin) {
+        return record({ ...details, type: 'main_frame', statusCode: navigation.statusCode }, true);
       }
     });
   });
@@ -246,11 +259,12 @@ export function observePageRequests(getState) {
     if (details.frameId !== 0 || !details.documentId || details.error === 'net::ERR_ABORTED' ||
         !parseUrlInfo(details.url).manageable) return;
     enqueue(() => {
-      const failure = responseErrors.get(details.tabId);
-      responseErrors.delete(details.tabId);
+      const navigation = navigations.get(details.tabId);
+      if (!navigation || navigation.origin !== new URL(details.url).origin) return;
+      navigations.delete(details.tabId);
       commit(details);
-      if (failure && failure.origin === new URL(details.url).origin) {
-        return record({ ...details, type: 'main_frame', error: null, statusCode: failure.statusCode }, true);
+      if (navigation.statusCode >= 400) {
+        return record({ ...details, type: 'main_frame', error: null, statusCode: navigation.statusCode }, true);
       }
       return record({ ...details, type: 'main_frame' }, true);
     });
@@ -259,14 +273,15 @@ export function observePageRequests(getState) {
     if (details.tabId < 0) return;
     if (details.type === 'main_frame') {
       enqueue(() => {
-        const response = responseErrors.get(details.tabId);
-        if (!finished || (details.error === 'net::ERR_ABORTED' && response?.requestId === details.requestId)) {
-          responseErrors.delete(details.tabId);
+        const { tabId, requestId } = details;
+        if (!finished) {
+          navigations.set(tabId, { requestId, origin: new URL(details.url).origin });
+        } else if (details.error === 'net::ERR_ABORTED' && navigations.get(tabId)?.requestId === requestId) {
+          navigations.delete(tabId);
         }
       });
       return;
     }
-    if (details.error === 'net::ERR_ABORTED') return;
     enqueue(() => record(details, finished));
   }
   chrome.webRequest.onBeforeRequest.addListener(details => observe(details, false), filter);
@@ -274,7 +289,7 @@ export function observePageRequests(getState) {
   chrome.webRequest.onErrorOccurred?.addListener(details => observe(details, true), filter);
   chrome.tabs.onRemoved.addListener(tabId => {
     enqueue(() => {
-      responseErrors.delete(tabId);
+      navigations.delete(tabId);
       for (const page of pages.values()) {
         if (page.tabId === tabId) discard(page);
       }

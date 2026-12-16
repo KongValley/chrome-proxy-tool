@@ -4,18 +4,37 @@ import { compileRules, implicitBypass, isWindows, matchBypassRule } from './matc
 import { ruleKey } from './config.js';
 import { routingRules } from './defaults.js';
 
+const subdomainPattern = /^\*\.[^?*/]+$/;
+
+function auditIndex(rules) {
+  const subdomains = new Map();
+  // Keep original positions so a complex expression can still win by priority.
+  const remaining = rules.map((rule, position) => {
+    if (rule.type !== 'wildcard' || !subdomainPattern.test(rule.pattern)) return rule;
+    const suffix = rule.pattern.slice(2).toLowerCase();
+    if (rule.enabled !== false && !subdomains.has(suffix)) subdomains.set(suffix, position);
+    return null;
+  });
+  return { ...compileRules(remaining), subdomains };
+}
+
 // Only report full coverage when it follows from the pattern. A match on an
 // example URL alone cannot prove that a domain and all its children are masked.
 function earlierMatch(index, rules, rule, position) {
   const exact = rule.type === 'exact';
   const domain = rule.type === 'domain';
-  const wildcardSuffix = rule.type === 'wildcard' && /^\*\.[^?*/]+$/.test(rule.pattern);
+  const wildcardSuffix = rule.type === 'wildcard' && subdomainPattern.test(rule.pattern);
   if (!exact && !domain && !wildcardSuffix) return null;
   const host = wildcardSuffix ? rule.pattern.slice(2).toLowerCase() : rule.pattern;
   let best = exact ? Math.min(index.exact[host] ?? position, position) : position;
   let suffix = host;
   while (suffix) {
     if (index.domains[suffix] < best) best = index.domains[suffix];
+    // *.example.test covers children and nested wildcards, excluding the apex.
+    if (wildcardSuffix || suffix !== host) {
+      const position = index.subdomains.get(suffix);
+      if (position < best) best = position;
+    }
     const dot = suffix.indexOf('.');
     if (dot < 0) break;
     suffix = suffix.slice(dot + 1);
@@ -57,13 +76,13 @@ function bypassIssue(rule, entries) {
 export function auditRules(state) {
   const rules = routingRules(state);
   const issues = new Map();
-  const index = compileRules(rules);
+  const index = auditIndex(rules);
   const first = new Map();
   const bypass = state.bypassList.map(text => ({ text, parsed: parseBypass(text) }));
   const nodes = new Set(state.proxies.map(proxy => proxy.id));
   rules.forEach((rule, position) => {
     if (rule.enabled === false) return;
-    const key = rule.type === 'wildcard' ? ruleKey(rule).toLowerCase() : ruleKey(rule);
+    const key = ruleKey(rule);
     const validation = validateRule(rule);
     if (!validation.valid || (rule.action === 'proxy' && (!nodes.size || (rule.proxyId && !nodes.has(rule.proxyId))))) {
       issues.set(rule, { kind: 'invalid', reason: validation.error || '代理节点不可用' });

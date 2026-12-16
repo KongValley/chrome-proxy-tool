@@ -1,7 +1,7 @@
 import { MODES, RULE_ACTIONS, RULE_TYPES, normalizeState, routingRules } from '../core/defaults.js';
 import { parseUrlInfo } from '../core/domain.js';
-import { changeConfig, parseConfig, validateProxyDependencies } from '../core/config.js';
-import { historyEntry, undoEntry } from '../core/history.js';
+import { changeConfig, equalConfig, parseConfig, validateProxyDependencies } from '../core/config.js';
+import { historyEntry, historySummary, undoEntry } from '../core/history.js';
 import { downloadRules, parseFeed, planSubscription, preserveLocalEdits } from '../core/subscriptions.js';
 import { canonicalHost, parseBypass } from '../core/hosts.js';
 import { evaluateUrl, implicitBypass, isWindows, removeSiteRule, upsertSiteRule } from '../core/matcher.js';
@@ -406,7 +406,7 @@ async function checkSubscription(id, scheduled = false) {
       controller.signal.throwIfAborted();
       const state = await getState();
       const feed = activeFeed(state, id);
-      if (JSON.stringify(feed) !== JSON.stringify(original)) throw new Error('订阅已修改，请重新检查');
+      if (!equalConfig(feed, original)) throw new Error('订阅已修改，请重新检查');
       const plan = planSubscription(state, feed, items);
       if (scheduled && feed.autoApply && plan.changed && !plan.counts.warnings) {
         return applySubscription(state, feed, plan);
@@ -423,7 +423,7 @@ async function checkSubscription(id, scheduled = false) {
       if (controller.signal.aborted) return;
       const state = await getState();
       const current = state.subscriptions.find(item => item.id === id);
-      if (JSON.stringify(current) !== JSON.stringify(original)) return;
+      if (!equalConfig(current, original)) return;
       const updated = { ...current, check: { time: Date.now(), error: reason } };
       await commitState(withFeed(state, updated), { preferencesOnly: true });
     });
@@ -714,8 +714,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         proxyControl.effective = stateIsEffective(state, proxyControl);
         if (routingError) proxyControl.error = routingError;
         const pageRequests = state.enabled && message.includeRequests ? await getPageRequests(activeTab) : undefined;
-        const history = message.includeHistory ? (await loadHistory()).map(({ id, title, detail, timestamp, patch, oversized }) =>
-          ({ id, title, detail, timestamp, oversized, undone: !patch && !oversized })) : undefined;
+        const history = message.includeHistory ? historySummary(state, await loadHistory()) : undefined;
         sendResponse({ ok: true, state, proxyControl, errors, activeTab, evaluation, pageRequests, history });
         return;
       }
@@ -753,8 +752,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse(await enqueue(async () => {
           const state = await getState();
           const history = await loadHistory();
-          const entry = history.find(item => item.id === message.id);
-          const next = undoEntry(state, entry);
+          const index = history.findIndex(item => item.id === message.id);
+          const entry = history[index];
+          const next = undoEntry(state, entry, history.slice(0, index));
           const preferencesOnly = Object.keys(entry.patch).every(key => key === 'settings');
           delete entry.patch;
           return commitState(preferencesOnly ? next : parseConfig(next, next.bypassList), { preferencesOnly, history });

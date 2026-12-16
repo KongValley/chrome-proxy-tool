@@ -308,6 +308,7 @@ export function setupManagement({ persist, send, refresh, notify, viewGroup, bul
       const { info, actions } = record(container, entry.title, new Date(entry.timestamp).toLocaleString());
       if (entry.detail) info.append(line(entry.detail));
       if (entry.oversized) actions.append(line('超出历史容量'));
+      else if (entry.expired) actions.append(line('规则已移除，无法撤销'));
       else if (entry.undone) actions.append(line('已撤销'));
       else actions.append(button('撤销', async event => {
         const btn = event.currentTarget;
