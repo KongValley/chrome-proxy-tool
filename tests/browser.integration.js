@@ -413,6 +413,103 @@ test('popup detects HTTP and network failures, filters, adds a selection and und
   assert.deepEqual(errors, []);
 });
 
+test('clicking the ungrouped title names all its rules across pages and persists after reload', async t => {
+  const { context, page, send, status, errors } = await launch();
+  t.after(() => context.close());
+  const state = createDefaultState();
+  state.rules = Array.from({ length: 84 }, (_, i) => ({
+    id: `rule-${i}`, pattern: `site-${i}.test`, type: 'domain', action: 'proxy', enabled: true,
+  }));
+  const saved = await send({ type: 'SAVE_STATE', state });
+  assert.ok(saved.ok, saved.error);
+  await page.click('[data-tab="groups"]');
+  const ungrouped = page.locator('[data-group=""]');
+  await ungrouped.getByText(/84 条规则/).waitFor();
+  await ungrouped.getByText('未分组', { exact: true }).click();
+  assert.equal(await page.inputValue('#groupName'), '未分组');
+  await page.fill('#groupName', '取消测试');
+  await page.click('#cancelGroup');
+  assert.deepEqual((await status()).state, saved.state);
+  await ungrouped.getByText('重命名').click();
+  await page.fill('#groupName', '  常用网站  ');
+  await page.press('#groupName', 'Enter');
+  const renamed = page.locator('[data-group="常用网站"]');
+  await renamed.waitFor();
+  await page.reload();
+  await renamed.getByText(/84 条规则/).waitFor();
+  await ungrouped.getByText(/^0 条规则/).waitFor();
+  assert.deepEqual((await status()).state.rules, saved.state.rules.map(rule => ({ ...rule, group: '常用网站' })));
+  await renamed.getByText('查看规则').click();
+  assert.equal(await page.inputValue('#ruleFilterGroup'), '常用网站');
+  assert.equal(await page.inputValue('#ruleGroup'), '');
+  assert.deepEqual(errors, []);
+});
+
+test('two simultaneous ungrouped renames require reviewing new members and preserve the draft', async t => {
+  const { context, page, send, status, errors } = await launch();
+  t.after(() => context.close());
+  const add = id => send({ type: 'CHANGE_CONFIG', change: { type: 'ADD_RULES', rules: [
+    { id, pattern: `${id}.test`, type: 'domain', action: 'direct', enabled: true },
+  ] } });
+  assert.ok((await add('original')).ok);
+  await page.click('[data-tab="groups"]');
+  const other = await context.newPage();
+  await other.goto(page.url());
+  for (const tab of [page, other]) {
+    const ungrouped = tab.locator('[data-group=""]');
+    await ungrouped.getByText('original.test').waitFor();
+    await ungrouped.getByText('重命名').click();
+  }
+  await other.fill('#groupName', '娱乐');
+  await page.fill('#groupName', '工作');
+  await page.click('#saveGroup');
+  await other.waitForSelector('[data-group="工作"]');
+  const latest = await add('later');
+  assert.ok(latest.ok, latest.error);
+  const remaining = other.locator('[data-group=""]');
+  await remaining.getByText('later.test').waitFor();
+  await other.click('#saveGroup');
+  await other.waitForSelector('#toast.show:has-text("分组成员已变化")');
+  assert.equal(await other.inputValue('#groupName'), '娱乐');
+  assert.deepEqual((await status()).state, latest.state);
+  await remaining.getByText('重命名').click();
+  assert.equal(await other.inputValue('#groupName'), '娱乐');
+  await other.click('#saveGroup');
+  await other.waitForSelector('[data-group="娱乐"]');
+  assert.deepEqual((await status()).state.rules.map(r => [r.id, r.group]), [['later', '娱乐'], ['original', '工作']]);
+  assert.deepEqual(errors, []);
+});
+
+test('JSON preview and group selectors distinguish legacy names from the ungrouped option', async t => {
+  const { context, page, send, status, errors } = await launch();
+  t.after(() => context.close());
+  const custom = '未分组（自定义）';
+  const second = '未分组（自定义 2）';
+  const third = '未分组（自定义 3）';
+  const saved = await send({ type: 'SAVE_STATE', state: { ...createDefaultState(), groups: ['未分组'] } });
+  assert.ok(saved.ok, saved.error);
+  await page.waitForFunction(() => document.querySelector('#navGroupCount').textContent === '1');
+  await page.setInputFiles('#rulesFileInput', {
+    name: 'legacy.json', mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify([
+      { pattern: 'legacy.test', group: '未分组' }, { pattern: 'note.test', note: '常用网站 · 未分组' },
+      { pattern: 'named.test', group: second }, { pattern: 'ungrouped.test', group: '' },
+    ])),
+  });
+  await page.waitForSelector('#sourceGroup');
+  assert.deepEqual(await page.locator('#sourceGroup option').allTextContents(), ['全部分组', '未分组', third, second]);
+  await page.selectOption('#sourceGroup', third);
+  assert.equal((await page.inputValue('#jsonRulePreview')).split('\n').length, 2);
+  await page.selectOption('#sourceGroup', { label: '全部分组' });
+  await page.click('#btnConfirmBatch');
+  await page.waitForSelector('#batchModal', { state: 'hidden' });
+  assert.deepEqual((await status()).state.rules.map(r => r.group), [third, third, second, '']);
+  assert.deepEqual(await page.locator('#ruleGroup option').allTextContents(), ['未分组', custom, third, second]);
+  await page.click('[data-tab="groups"]');
+  assert.equal(await page.locator('#groupList').getByText('未分组', { exact: true }).count(), 1);
+  assert.deepEqual(errors, []);
+});
+
 test('group controls, shadowed JSON preview, tester priority and history work together', async t => {
   const { context, page, status, errors } = await launch();
   t.after(() => context.close());

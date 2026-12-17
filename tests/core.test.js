@@ -30,7 +30,7 @@ import {
   upsertSiteRule,
 } from '../src/core/matcher.js';
 import { buildChromeProxyConfig, generatePacScript } from '../src/core/pac.js';
-import { changeConfig, deletionImpact, editChange, parseConfig, parseRuleImport, planImport } from '../src/core/config.js';
+import { changeConfig, deletionImpact, editChange, groupMembers, parseConfig, parseRuleImport, planImport } from '../src/core/config.js';
 import { auditRules } from '../src/core/audit.js';
 import { historyEntry, historySummary, undoEntry } from '../src/core/history.js';
 import { parseFeed, planSubscription, preserveLocalEdits } from '../src/core/subscriptions.js';
@@ -497,6 +497,85 @@ test('groups survive old imports, pause independently of rule switches and prese
   const dissolved = changeConfig(renamed, { type: 'DELETE_GROUP', group: '开发' });
   assert.deepEqual(dissolved.pausedGroups, []);
   assert.equal(dissolved.rules.find(rule => rule.id === github.id).group, '');
+});
+
+test('renaming the ungrouped bucket moves only its rules and subscriptions and is reversible', () => {
+  const state = normalizeState({
+    groups: ['工作'], pausedGroups: ['工作'],
+    subscriptions: [
+      { id: 'a', name: '资料', url: 'https://feed.test/a' },
+      { id: 'b', name: '文档', url: 'https://feed.test/b', group: '工作' },
+    ],
+    rules: [
+      { pattern: 'one.test', subscriptionId: 'a' },
+      { pattern: 'two.test', group: '工作', subscriptionId: 'b' },
+      { pattern: 'three.test', enabled: false, action: 'direct' },
+    ],
+  });
+  const change = { type: 'RENAME_GROUP', group: '', name: '常用', expected: groupMembers(state, '') };
+  const renamed = parseConfig(preserveLocalEdits(state, changeConfig(state, change)));
+  assert.deepEqual(renamed.groups, ['工作', '常用']);
+  assert.deepEqual(renamed.pausedGroups, state.pausedGroups);
+  assert.deepEqual(renamed.rules, state.rules.map(rule => ({ ...rule, group: rule.group || '常用' })));
+  assert.deepEqual(renamed.subscriptions, [{ ...state.subscriptions[0], group: '常用' }, state.subscriptions[1]]);
+  const restored = undoEntry(renamed, historyEntry(state, renamed, change));
+  assert.deepEqual(restored.groups, state.groups);
+  assert.deepEqual(restored.rules, state.rules);
+  assert.equal(restored.subscriptions[0].group, '');
+  assert.throws(() => changeConfig(state, { ...change, name: '工作' }), /已存在/);
+  assert.throws(() => changeConfig(state, { ...change, name: '' }), /分组名/);
+  assert.throws(() => changeConfig(state, { type: 'DELETE_GROUP', group: '' }), /分组已变更/);
+  assert.throws(() => changeConfig(state, { type: 'CREATE_GROUP', name: '未分组' }), /已存在/);
+  assert.equal(changeConfig(state, { ...change, name: '未分组' }), state);
+});
+
+test('rename detects replaced rules and subscriptions even when the counts match', () => {
+  const state = normalizeState({
+    groups: ['工作'],
+    subscriptions: [{ id: 'feed', name: '订阅', url: 'https://feed.test/' }],
+    rules: [{ pattern: 'first.test' }, { pattern: 'second.test' }, { pattern: 'third.test', group: '工作' }],
+  });
+  const rename = { type: 'RENAME_GROUP', group: '', name: '常用', expected: groupMembers(state, '') };
+  assert.throws(() => changeConfig(state, { ...rename, expected: undefined }), /分组成员已变化/);
+  const changedFeed = { ...state.subscriptions[0], id: 'other' };
+  assert.throws(() => changeConfig({ ...state, subscriptions: [changedFeed] }, rename), /分组成员已变化/);
+  const replaced = state.rules.map((r, i) => i === 0 ? { ...r, id: 'replacement' } : r);
+  assert.throws(() => changeConfig({ ...state, rules: replaced }, rename), /分组成员已变化/);
+  const named = { ...rename, group: '工作', expected: groupMembers(state, '工作') };
+  assert.throws(() => changeConfig({ ...state, rules: state.rules.slice(0, 2) }, named), /分组成员已变化/);
+  const reordered = [...state.rules].reverse();
+  const saved = changeConfig({ ...state, rules: reordered }, rename);
+  assert.deepEqual(saved.rules.map(rule => rule.id), reordered.map(rule => rule.id));
+  assert.deepEqual(saved.rules.map(rule => rule.group), ['工作', '常用', '常用']);
+});
+
+test('legacy custom groups keep their own members, paused state and distinct names on import', () => {
+  const custom = '未分组（自定义）';
+  const second = '未分组（自定义 2）';
+  const first = { ...createDefaultState(), groups: ['未分组', custom], pausedGroups: ['未分组'],
+    subscriptions: [{ id: 'f', name: '未分组', url: 'https://feed.test/', group: '未分组',
+      interval: 0, enabled: true, autoApply: false, excluded: [] }],
+    rules: ['未分组', custom, ''].map((group, i) => ({
+      id: `rule-${i}`, group, type: 'domain', pattern: `site-${i}.test`, action: 'proxy', enabled: true,
+    })),
+  };
+  for (const state of [normalizeState(first), parseConfig(first)]) {
+    assert.deepEqual(state.groups, [second, custom]);
+    assert.deepEqual(state.pausedGroups, [second]);
+    assert.equal(state.subscriptions[0].name, '未分组');
+    assert.equal(state.subscriptions[0].group, second);
+    assert.deepEqual(state.rules.map(rule => rule.group), [second, custom, '']);
+    assert.deepEqual(parseConfig(state), state);
+    assert.equal(runPac(state, 'https://site-0.test'), 'DIRECT');
+    assert.equal(evaluateUrl(state, 'https://site-2.test').route, 'proxy');
+  }
+  const local = normalizeState({ groups: [custom], rules: [{ pattern: 'note.test', note: '常用网站 · 未分组' }] });
+  const classified = changeConfig(local, { type: 'CLASSIFY_COMMON' });
+  assert.deepEqual(classified.groups, [custom, second]);
+  assert.equal(classified.rules[0].group, second);
+  const imported = changeConfig(local, { type: 'IMPORT_JSON_RULES', rules: first.rules });
+  assert.deepEqual(imported.groups, [custom, second]);
+  assert.deepEqual(imported.rules.map(rule => rule.group), ['', second, custom, '']);
 });
 
 test('history restores batch priority and original actions without overwriting unrelated later work', () => {

@@ -1,7 +1,7 @@
-import { MODES, RULE_ACTIONS, RULE_TYPES, normalizeState, routingRules } from '../core/defaults.js';
+import { MODES, RULE_ACTIONS, RULE_TYPES, UNGROUPED_LABEL, normalizeState, routingRules } from '../core/defaults.js';
 import { parseUrlInfo } from '../core/domain.js';
 import { changeConfig, equalConfig, parseConfig, validateProxyDependencies } from '../core/config.js';
-import { historyEntry, historySummary, undoEntry } from '../core/history.js';
+import { historyEntry, historySummary, migrateGroupHistory, undoEntry } from '../core/history.js';
 import { downloadRules, parseFeed, planSubscription, preserveLocalEdits } from '../core/subscriptions.js';
 import { canonicalHost, parseBypass } from '../core/hosts.js';
 import { evaluateUrl, implicitBypass, isWindows, removeSiteRule, upsertSiteRule } from '../core/matcher.js';
@@ -754,9 +754,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           const history = await loadHistory();
           const index = history.findIndex(item => item.id === message.id);
           const entry = history[index];
-          const next = undoEntry(state, entry, history.slice(0, index));
+          let next = undoEntry(state, entry, history.slice(0, index));
           const preferencesOnly = Object.keys(entry.patch).every(key => key === 'settings');
           delete entry.patch;
+          // An older deletion may have kept the reserved group only in history.
+          if (next.groups.includes(UNGROUPED_LABEL)) {
+            const name = migrateGroupHistory(next.groups, history);
+            next = changeConfig(next, { type: 'RENAME_GROUP', group: UNGROUPED_LABEL, name });
+          }
           return commitState(preferencesOnly ? next : parseConfig(next, next.bypassList), { preferencesOnly, history });
         }));
         return;

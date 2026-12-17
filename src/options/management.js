@@ -1,5 +1,5 @@
-import { generateId, validFeedUrl } from '../core/defaults.js';
-import { commonGroup } from '../core/config.js';
+import { UNGROUPED_LABEL, generateId, validFeedUrl } from '../core/defaults.js';
+import { commonGroup, groupMembers } from '../core/config.js';
 
 const $ = id => document.getElementById(id);
 
@@ -12,10 +12,10 @@ export function button(label, action, style = '') {
   return element;
 }
 
-function line(text, className = 'card-sub') {
+function line(content, className = 'card-sub') {
   const el = document.createElement('div');
   el.className = className;
-  el.textContent = text;
+  el.append(content);
   return el;
 }
 
@@ -23,7 +23,7 @@ export function groupOptions(select, groups, first, keepMissing = false) {
   const value = select.options.length ? select.value : first?.value || '';
   select.replaceChildren();
   if (first) select.add(first);
-  select.add(new Option('未分组', ''));
+  select.add(new Option(UNGROUPED_LABEL, ''));
   for (const group of groups) select.add(new Option(group, group));
   if (![...select.options].some(option => option.value === value)) {
     if (!keepMissing) return;
@@ -57,32 +57,60 @@ function exportGroup(group, rules) {
   const blob = new Blob([JSON.stringify({ rules: data }, null, 2)], { type: 'application/json' });
   const link = document.createElement('a');
   link.href = URL.createObjectURL(blob);
-  link.download = `proxypilot-${(group || '未分组').replace(/[\\\/:*?"<>|]/g, '_')}.json`;
+  link.download = `proxypilot-${(group || UNGROUPED_LABEL).replace(/[\\\/:*?"<>|]/g, '_')}.json`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
 export function setupManagement({ persist, send, refresh, notify, viewGroup, bulk }) {
-  let editingGroup = '';
+  let editingGroup = null;
   let editingFeed = null;
   let preview = null;
   let checking = null;
   let currentState;
 
   function resetGroup() {
-    editingGroup = '';
+    editingGroup = null;
     $('groupName').value = '';
     $('groupTitle').textContent = '新建分组';
     $('saveGroup').textContent = '新建分组';
     $('cancelGroup').classList.add('hidden');
+    $('ungroupedHint').classList.add('hidden');
+  }
+
+  function groupHeading(state, group) {
+    const name = group || UNGROUPED_LABEL;
+    const heading = document.createElement('button');
+    heading.type = 'button';
+    heading.className = 'group-rename';
+    const label = document.createElement('span');
+    label.textContent = name;
+    const action = document.createElement('span');
+    action.textContent = '重命名';
+    heading.append(label, action);
+    heading.addEventListener('click', () => {
+      if (editingGroup?.group !== group) $('groupName').value = name;
+      editingGroup = { group, expected: groupMembers(state, group) };
+      $('groupTitle').textContent = '重命名分组';
+      $('saveGroup').textContent = '保存';
+      $('cancelGroup').classList.remove('hidden');
+      $('ungroupedHint').classList.toggle('hidden', group !== '');
+      $('groupName').focus();
+      $('groupName').select();
+    });
+    return heading;
   }
 
   $('cancelGroup').addEventListener('click', resetGroup);
   $('groupForm').addEventListener('submit', async event => {
     event.preventDefault();
     const name = $('groupName').value.trim();
-    const type = editingGroup ? 'RENAME_GROUP' : 'CREATE_GROUP';
-    if (await persist({ type, name, group: editingGroup }, '分组已保存')) resetGroup();
+    const draft = editingGroup;
+    const change = draft ? { type: 'RENAME_GROUP', ...draft, name } : { type: 'CREATE_GROUP', name };
+    $('saveGroup').disabled = true;
+    const saved = await persist(change, '分组已保存');
+    $('saveGroup').disabled = false;
+    if (saved && editingGroup === draft && $('groupName').value.trim() === name) resetGroup();
   });
   $('classifyCommon').addEventListener('click', () => persist({ type: 'CLASSIFY_COMMON' }, '已整理常用网站规则'));
 
@@ -96,7 +124,7 @@ export function setupManagement({ persist, send, refresh, notify, viewGroup, bul
       const count = rules.filter(rule => rule.enabled).length;
       const paused = state.pausedGroups.includes(group);
       const description = paused ? '分组已暂停' : `已启用 ${count} 条`;
-      const { row, info, actions } = record(container, group || '未分组', `${rules.length} 条规则 · ${description}`);
+      const { row, info, actions } = record(container, groupHeading(state, group), `${rules.length} 条规则 · ${description}`);
       row.dataset.group = group;
       if (group) {
         const toggle = document.createElement('label');
@@ -123,7 +151,7 @@ export function setupManagement({ persist, send, refresh, notify, viewGroup, bul
         }
         const route = document.createElement('select');
         route.className = 'select compact';
-        route.setAttribute('aria-label', `${group || '未分组'} · 整组路由`);
+        route.setAttribute('aria-label', `${group || UNGROUPED_LABEL} · 整组路由`);
         route.add(new Option('整组路由…', ''));
         route.add(new Option('全部直连', 'direct'));
         route.add(new Option('跟随默认代理', 'proxy'));
@@ -137,17 +165,10 @@ export function setupManagement({ persist, send, refresh, notify, viewGroup, bul
         });
         actions.append(route, button('导出 JSON', () => exportGroup(group, rules)));
       }
-      if (group) actions.append(button('重命名', () => {
-        editingGroup = group;
-        $('groupName').value = group;
-        $('groupTitle').textContent = '重命名分组';
-        $('saveGroup').textContent = '保存';
-        $('cancelGroup').classList.remove('hidden');
-        $('groupName').focus();
-      }), button('解散', async () => {
+      if (group) actions.append(button('解散', async () => {
         const effect = paused ? '成员规则将按各自的开关生效。' : '';
         if (!confirm(`解散“${group}”并将其规则和订阅移至未分组？${effect}`)) return;
-        if (await persist({ type: 'DELETE_GROUP', group }, '已解散分组') && group === editingGroup) resetGroup();
+        if (await persist({ type: 'DELETE_GROUP', group }, '已解散分组') && group === editingGroup?.group) resetGroup();
       }, 'btn-danger'));
     }
   }
@@ -260,7 +281,7 @@ export function setupManagement({ persist, send, refresh, notify, viewGroup, bul
       const frequency = { 0: '手动', 1: '每小时', 24: '每天', 168: '每周' }[feed.interval];
       const mode = feed.interval && feed.autoApply ? '自动应用' : '预览确认';
       const { info, actions } = record(container, feed.name,
-        `${size} 条规则 · ${feed.group || '未分组'} · ${feed.enabled ? frequency : '已暂停'} · ${mode}`);
+        `${size} 条规则 · ${feed.group || UNGROUPED_LABEL} · ${feed.enabled ? frequency : '已暂停'} · ${mode}`);
       info.append(line(feed.url, 'card-sub mono'));
       const check = feed.check;
       if (check) {

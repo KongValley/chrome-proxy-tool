@@ -1,6 +1,7 @@
 import { canonicalHost, normalizeBypass, normalizePattern } from './hosts.js';
 
 export const SCHEMA_VERSION = 1;
+export const UNGROUPED_LABEL = '未分组';
 
 export const MODES = Object.freeze({
   DIRECT: 'direct',
@@ -130,6 +131,14 @@ export function isGroupName(name) {
   return typeof name === 'string' && name.length > 0 && name.length <= 64 && name === name.trim();
 }
 
+// A legacy group named “未分组” has its own members and pause state. Keep it
+// separate from both the empty group and any existing custom names.
+export function legacyGroupName(taken) {
+  let name = `${UNGROUPED_LABEL}（自定义）`;
+  for (let i = 2; taken.has(name); i++) name = `${UNGROUPED_LABEL}（自定义 ${i}）`;
+  return name;
+}
+
 export function validFeedUrl(value) {
   if (typeof value !== 'string' || !URL.canParse(value)) return false;
   const url = new URL(value);
@@ -153,7 +162,7 @@ export function routingRules(state) {
   return cached.effective;
 }
 
-export function normalizeState(raw) {
+export function normalizeState(raw, legacyName) {
   const defaults = createDefaultState();
   if (!raw || typeof raw !== 'object') {
     return defaults;
@@ -174,15 +183,19 @@ export function normalizeState(raw) {
     ? raw.activeProxyId
     : (proxies[0]?.id ?? null);
 
-  const groups = new Set(Array.isArray(raw.groups) ? raw.groups.filter(isGroupName) : []);
-  const pausedGroups = Array.isArray(raw.pausedGroups) ? raw.pausedGroups.filter(group => groups.has(group)) : [];
+  const groups = new Map();
+  for (const name of Array.isArray(raw.groups) ? raw.groups : []) {
+    if (isGroupName(name)) groups.set(name, name);
+  }
+  if (groups.has(UNGROUPED_LABEL)) groups.set(UNGROUPED_LABEL, legacyName ?? legacyGroupName(groups));
+  const pausedGroups = Array.isArray(raw.pausedGroups) ? raw.pausedGroups.map(name => groups.get(name)).filter(Boolean) : [];
   const subscriptions = (Array.isArray(raw.subscriptions) ? raw.subscriptions : [])
     .filter(item => item?.id && isGroupName(item.name) && validFeedUrl(item.url))
     .map(item => ({
       id: item.id,
       name: item.name,
       url: item.url.trim(),
-      group: groups.has(item.group) ? item.group : '',
+      group: groups.get(item.group) ?? '',
       interval: [1, 24, 168].includes(item.interval) ? item.interval : 0,
       autoApply: item.autoApply === true,
       enabled: item.enabled !== false,
@@ -199,7 +212,7 @@ export function normalizeState(raw) {
         .map((r) => ({
           ...r,
           proxyId: r.proxyId && proxyIds.has(r.proxyId) ? r.proxyId : null,
-          group: groups.has(r.group) ? r.group : '',
+          group: groups.get(r.group) ?? '',
           subscriptionId: subscriptionIds.has(r.subscriptionId) ? r.subscriptionId : null,
         }))
     : [];
@@ -223,7 +236,7 @@ export function normalizeState(raw) {
     activeProxyId,
     proxies,
     rules,
-    groups: [...groups],
+    groups: [...groups.values()],
     pausedGroups: [...new Set(pausedGroups)],
     subscriptions,
     bypassList,

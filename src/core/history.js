@@ -1,4 +1,4 @@
-import { generateId } from './defaults.js';
+import { UNGROUPED_LABEL, generateId, legacyGroupName } from './defaults.js';
 import { equalConfig as equal, normalizeRuleKey, ruleKey } from './config.js';
 
 const titles = {
@@ -16,6 +16,34 @@ const titles = {
 const collections = ['rules', 'proxies', 'subscriptions'];
 const fields = ['mode', 'activeProxyId', 'autoDefaultAction'];
 const valueLists = ['groups', 'pausedGroups', 'bypassList'];
+
+// The state and its undo records share group names as keys. Choose a name
+// that is also free in earlier versions, including deleted groups.
+export function migrateGroupHistory(groups, history) {
+  const taken = new Set(groups);
+  const references = [];
+  function collect(row, key) {
+    if (row[key] === UNGROUPED_LABEL) references.push([row, key]);
+    else if (row[key]) taken.add(row[key]);
+  }
+  for (const { patch } of history) {
+    if (!patch) continue;
+    for (const side of ['before', 'after']) {
+      for (const key of ['groups', 'pausedGroups']) {
+        for (const row of patch[key]?.[side] || []) {
+          collect(row.item, 'id');
+          collect(row, 'anchor');
+        }
+      }
+      for (const key of ['rules', 'subscriptions']) {
+        for (const row of patch[key]?.[side] || []) collect(row.item, 'group');
+      }
+    }
+  }
+  const name = legacyGroupName(taken);
+  for (const [row, key] of references) row[key] = name;
+  return name;
+}
 
 // Store only changed items. Order is relative to a stable neighbour so newer
 // unrelated inserts can survive undoing a deletion or a priority change.

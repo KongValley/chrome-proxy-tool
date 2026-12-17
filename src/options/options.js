@@ -1015,7 +1015,7 @@ $('rulesFileInput').addEventListener('change', async (event) => {
   if (!file) return;
   try {
     const data = JSON.parse(await file.text());
-    const rules = parseRuleImport(data);
+    const rules = parseRuleImport(data, state.groups);
     if (event.target.files[0] === file && $('batchModal').classList.contains('hidden')) {
       openBatchModal(rules, file.name);
     }

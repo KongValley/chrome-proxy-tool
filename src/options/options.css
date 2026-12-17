@@ -717,6 +717,27 @@ dialog.modal::backdrop {
 }
 .bulk-bar label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
 .inline-form .input { flex: 1; min-width: 140px; }
+#ungroupedHint { flex-basis: 100%; margin: 0; }
+.group-rename {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.group-rename span:last-child {
+  flex-shrink: 0;
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 500;
+}
+.group-rename:hover { color: var(--primary); }
+.group-rename:hover span:last-child { text-decoration: underline; }
 .record { justify-content: space-between; padding: 16px 0; }
 .record:first-child { padding-top: 0; }
 .record:last-child { padding-bottom: 0; }

@@ -1,4 +1,5 @@
-import { normalizeState } from './defaults.js';
+import { UNGROUPED_LABEL, normalizeState } from './defaults.js';
+import { migrateGroupHistory } from './history.js';
 
 export const STORAGE_KEY = 'proxypilot_state';
 export const HISTORY_KEY = 'proxypilot_history';
@@ -7,8 +8,15 @@ const MAX_ERROR_LOG = 30;
 
 export async function loadState() {
   const res = await chrome.storage.local.get(STORAGE_KEY);
-  const state = normalizeState(res[STORAGE_KEY]);
-  if (res[STORAGE_KEY] === undefined) await saveState(state);
+  const raw = res[STORAGE_KEY];
+  if (Array.isArray(raw?.groups) && raw.groups.includes(UNGROUPED_LABEL)) {
+    const history = await loadHistory();
+    const state = normalizeState(raw, migrateGroupHistory(raw.groups, history));
+    await saveWithHistory(state, history);
+    return state;
+  }
+  const state = normalizeState(raw);
+  if (raw === undefined) await saveState(state);
   return state;
 }
 

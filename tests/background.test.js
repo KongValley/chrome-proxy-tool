@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createDefaultState } from '../src/core/defaults.js';
-import { STORAGE_KEY, appendError, clearErrors, loadErrors } from '../src/core/storage.js';
+import { createDefaultState, normalizeState } from '../src/core/defaults.js';
+import { changeConfig } from '../src/core/config.js';
+import { historyEntry } from '../src/core/history.js';
+import { HISTORY_KEY, STORAGE_KEY, appendError, clearErrors, loadErrors } from '../src/core/storage.js';
 
 async function setup(t, sessionQuota = 10485760) {
   const storage = { [STORAGE_KEY]: createDefaultState() };
@@ -472,6 +474,48 @@ test('concurrent logs retain distinct failures, merge repeats and respect cleari
   await Promise.all([appendError({ error: 'old' }), clearErrors(), appendError({ error: 'new' })]);
   assert.deepEqual((await loadErrors()).map(r => r.error), ['new']);
 });
+
+for (const deleted of [false, true]) {
+  test(`legacy group migration preserves undo for ${deleted ? 'deleted' : 'active'} groups`, async t => {
+    const { storage, send } = await setup(t);
+    const custom = '未分组（自定义）';
+    const original = normalizeState({ ...storage[STORAGE_KEY], groups: [custom],
+      rules: [{ pattern: 'legacy.test', subscriptionId: 'f' }],
+      subscriptions: [{ id: 'f', name: '订阅', url: 'https://feed.test/' }],
+    });
+    const legacy = { ...original, groups: [custom, '未分组'], pausedGroups: ['未分组'],
+      rules: [{ ...original.rules[0], group: '未分组' }],
+      subscriptions: [{ ...original.subscriptions[0], group: '未分组' }],
+    };
+    const imported = historyEntry(original, legacy, { type: 'SAVE_STATE' });
+    const history = [imported];
+    let state = legacy;
+    for (const group of deleted ? [custom, '未分组'] : [custom]) {
+      const change = { type: 'DELETE_GROUP', group };
+      const next = changeConfig(state, change);
+      history.unshift(historyEntry(state, next, change));
+      state = next;
+    }
+    storage[STORAGE_KEY] = state;
+    storage[HISTORY_KEY] = history;
+    const undo = async entry => {
+      const result = await send({ type: 'UNDO', id: entry.id });
+      assert.ok(result.ok, result.error);
+      return result.state;
+    };
+    const migrated = deleted ? await undo(history[0]) : (await send({ type: 'GET_STATUS' })).state;
+    const alias = '未分组（自定义 2）';
+    assert.deepEqual(migrated.groups, [alias]);
+    assert.deepEqual(migrated.pausedGroups, [alias]);
+    assert.equal(migrated.rules[0].group, alias);
+    assert.equal(migrated.subscriptions[0].group, alias);
+    assert.deepEqual((await undo(history.at(-2))).groups, [custom, alias]);
+    const restored = await undo(imported);
+    assert.deepEqual(restored.groups, [custom]);
+    assert.deepEqual(restored.rules, original.rules);
+    assert.equal(restored.subscriptions[0].group, '');
+  });
+}
 
 test('undo validates subsequent operations, rolls back failed writes and retains only successful history', async t => {
   const { change, send, local, status } = await setup(t);

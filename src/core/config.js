@@ -1,9 +1,23 @@
-import { MODES, RULE_ACTIONS, RULE_TYPES, SCHEMA_VERSION, isGroupName, normalizeState, routingRules, validFeedUrl } from './defaults.js';
+import {
+  MODES, RULE_ACTIONS, RULE_TYPES, SCHEMA_VERSION, UNGROUPED_LABEL,
+  isGroupName, legacyGroupName, normalizeState, routingRules, validFeedUrl,
+} from './defaults.js';
 import { normalizePattern, validateProxy, validateRule } from './domain.js';
 import { normalizeBypass } from './hosts.js';
 
 function requireValid(condition, message) {
   if (!condition) throw new Error(message);
+}
+
+function validateNewGroupName(groups, name) {
+  requireValid(isGroupName(name), '请输入 1 至 64 字的分组名');
+  requireValid(name !== UNGROUPED_LABEL && !groups.includes(name), '分组名已存在');
+}
+
+export function groupMembers(state, group) {
+  // Reordering a rule or changing its routing does not change membership.
+  const ids = items => items.filter(item => (item.group ?? '') === group).map(item => item.id).sort();
+  return { rules: ids(state.rules), subscriptions: ids(state.subscriptions) };
 }
 
 // Chrome storage may deserialize object keys in a different order.
@@ -161,11 +175,19 @@ function deleteProxy(state, change) {
   };
 }
 
-export function parseRuleImport(raw) {
+function resolveImportedGroups(rules, existingGroups) {
+  if (!rules.some(rule => rule.group === UNGROUPED_LABEL)) return rules;
+  const taken = new Set(existingGroups);
+  for (const rule of rules) taken.add(rule.group);
+  const name = legacyGroupName(taken);
+  return rules.map(rule => rule.group === UNGROUPED_LABEL ? { ...rule, group: name } : rule);
+}
+
+export function parseRuleImport(raw, existingGroups = []) {
   const rules = Array.isArray(raw) ? raw : raw?.rules;
   requireValid(Array.isArray(rules), '请选择包含 rules 的配置文件或 JSON 规则数组');
   requireValid(rules.length, '文件中的规则列表为空');
-  return rules.map((entry, index) => {
+  const parsed = rules.map((entry, index) => {
     const item = typeof entry === 'string' ? { pattern: entry } : entry;
     const label = `第 ${index + 1} 条规则`;
     requireValid(typeof item?.pattern === 'string' &&
@@ -185,6 +207,7 @@ export function parseRuleImport(raw) {
       note,
     };
   });
+  return resolveImportedGroups(parsed, existingGroups);
 }
 
 export function commonGroup(note) {
@@ -236,6 +259,15 @@ export function planImport(existing, incoming) {
   return { insert, conflicts, duplicates, actionConflicts, proxyConflicts, snapshot };
 }
 
+function withRuleGroups(state, rules) {
+  const grouped = resolveImportedGroups(rules, state.groups);
+  const groups = new Set(state.groups);
+  for (const rule of grouped) {
+    if (rule.group) groups.add(rule.group);
+  }
+  return { ...state, groups: [...groups], rules: grouped };
+}
+
 function importRules(state, change) {
   const plan = planImport(state.rules, change.rules);
   if (change.snapshot || plan.conflicts.length) {
@@ -252,8 +284,7 @@ function importRules(state, change) {
   }
   if (change.type === 'IMPORT_JSON_RULES') {
     const existing = state.rules.map(rule => replacements.get(rule) ?? rule);
-    const groups = [...new Set([...state.groups, ...plan.insert.map(rule => rule.group).filter(Boolean)])];
-    return { ...state, groups, rules: [...existing, ...plan.insert] };
+    return withRuleGroups(state, [...existing, ...plan.insert]);
   }
   if (!replace) return { ...state, rules: [...plan.insert, ...state.rules] };
   const incoming = new Map(plan.insert.map(rule => [rule, rule]));
@@ -276,8 +307,7 @@ export function changeConfig(state, change) {
     case 'SET_ACTIVE_PROXY':
       return { ...state, activeProxyId: change.id };
     case 'CREATE_GROUP': {
-      requireValid(isGroupName(change.name), '请输入 1 至 64 字的分组名');
-      requireValid(!state.groups.includes(change.name), '分组名已存在');
+      validateNewGroupName(state.groups, change.name);
       return { ...state, groups: [...state.groups, change.name] };
     }
     case 'SET_GROUP_PAUSED': {
@@ -291,14 +321,21 @@ export function changeConfig(state, change) {
     case 'DELETE_GROUP': {
       const { group } = change;
       const name = change.type === 'DELETE_GROUP' ? '' : change.name;
-      requireValid(state.groups.includes(group), '分组已变更，请刷新');
+      const fromUngrouped = change.type === 'RENAME_GROUP' && group === '';
+      requireValid(fromUngrouped || state.groups.includes(group), '分组已变更，请刷新');
       if (change.type === 'RENAME_GROUP') {
-        requireValid(isGroupName(name) && !state.groups.includes(name), '请输入 1 至 64 字且未使用的分组名');
+        if (name === (group || UNGROUPED_LABEL)) return state;
+        if (fromUngrouped || change.expected !== undefined) {
+          requireValid(equalConfig(change.expected, groupMembers(state, group)),
+            '分组成员已变化，草稿已保留。请核对后重新点击分组名，再保存');
+        }
+        validateNewGroupName(state.groups, name);
       }
-      const rename = item => item.group === group ? { ...item, group: name } : item;
+      const rename = item => (item.group ?? '') === group ? { ...item, group: name } : item;
+      const renameList = names => names.map(value => value === group ? name : value).filter(Boolean);
       return {
-        ...state, groups: state.groups.map(value => value === group ? name : value).filter(Boolean),
-        pausedGroups: state.pausedGroups.map(value => value === group ? name : value).filter(Boolean),
+        ...state, groups: fromUngrouped ? [...state.groups, name] : renameList(state.groups),
+        pausedGroups: renameList(state.pausedGroups),
         rules: rules.map(rename), subscriptions: state.subscriptions.map(rename),
       };
     }
@@ -318,8 +355,7 @@ export function changeConfig(state, change) {
     }
     case 'CLASSIFY_COMMON': {
       const grouped = rules.map(rule => rule.group ? rule : { ...rule, group: commonGroup(rule.note) });
-      const groups = [...new Set([...state.groups, ...grouped.map(rule => rule.group).filter(Boolean)])];
-      return { ...state, groups, rules: grouped };
+      return withRuleGroups(state, grouped);
     }
     case 'SAVE_SUBSCRIPTION': {
       const feed = change.feed;
