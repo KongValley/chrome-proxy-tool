@@ -1,6 +1,7 @@
 import { MODES, RULE_ACTIONS, RULE_TYPES, routingRules } from '../core/defaults.js';
 import { evaluateUrl, findExactTargetRule, implicitBypass, isSiteBypass, isWindows, pathRuleVersion } from '../core/matcher.js';
 import { HISTORY_KEY, STORAGE_KEY } from '../core/storage.js';
+import { ConnectionError, createStatusReader, sendBackgroundMessage } from '../core/connection.js';
 
 const els = {
   headerSubtitle: document.getElementById('headerSubtitle'),
@@ -58,7 +59,7 @@ let pageRequests = null;
 let selectedScope = 'domain'; // 'domain' | 'exact'
 let toastTimer = null;
 let effective = false;
-let refreshId = 0;
+const readStatus = createStatusReader('弹窗', loadInitialStatus);
 let visibleHosts = [];
 let resourceFilter = 'all';
 let latestOperation;
@@ -75,11 +76,12 @@ function showToast(msg) {
 }
 
 async function sendBgMessage(payload) {
-  const res = await chrome.runtime.sendMessage(payload);
-  if (!res?.ok) {
-    throw new Error(res?.error || '操作失败');
+  try {
+    return await sendBackgroundMessage(payload);
+  } catch (error) {
+    if (error instanceof ConnectionError) loadInitialStatus().catch(console.error);
+    throw error;
   }
-  return res;
 }
 
 function openOptions(hash = '') {
@@ -433,10 +435,8 @@ function render() {
 }
 
 async function loadInitialStatus() {
-  const request = ++refreshId;
-  const res = await sendBgMessage({ type: 'GET_STATUS', includeRequests: true, includeHistory: true });
-  if (request !== refreshId) return;
-  if (typeof res.state.enabled !== 'boolean') throw new Error('请在 chrome://extensions/ 重新加载 ProxyPilot');
+  const res = await readStatus({ includeRequests: true, includeHistory: true });
+  if (!res) return;
   if (!currentState) els.masterSwitch.disabled = false;
   const initial = !currentState || currentEval?.host !== res.evaluation?.host;
   if (pageRequests?.documentId !== res.pageRequests?.documentId) {
@@ -473,13 +473,13 @@ async function loadInitialStatus() {
   }
 
   render();
+  return true;
 }
 
 async function saveAndRefresh(change, toastMsg = '') {
   try {
     await sendBgMessage({ type: 'CHANGE_CONFIG', change });
-    await loadInitialStatus();
-    if (toastMsg) showToast(toastMsg);
+    if (await loadInitialStatus() && toastMsg) showToast(toastMsg);
   } catch (error) {
     render();
     showToast(error.message);
@@ -625,8 +625,7 @@ els.btnUndo.addEventListener('click', async () => {
   try {
     await sendBgMessage({ type: 'UNDO', id: latestOperation.id });
     els.reloadPrompt.classList.add('hidden');
-    await loadInitialStatus();
-    showToast('已撤销，刷新网页即可重新验证');
+    if (await loadInitialStatus()) showToast('已撤销，刷新网页即可重新验证');
   } catch (error) {
     showToast(error.message);
   } finally {

@@ -40,6 +40,15 @@
       </div>
     </header>
 
+    <section id="connectionPanel" class="connection-panel hidden" aria-labelledby="connectionTitle">
+      <strong id="connectionTitle">无法读取代理状态</strong>
+      <p id="connectionMessage" role="status"></p>
+      <div class="connection-actions">
+        <button id="btnReconnect" class="btn btn-primary">重新连接</button>
+        <button id="btnReloadExtension" class="btn">重新加载插件</button>
+      </div>
+    </section>
+
     <section id="disabledPanel" class="card hidden" role="status">
       <strong>代理设置已交还 Chrome</strong>
       <div id="resumeHint"></div>

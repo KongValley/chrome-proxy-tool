@@ -111,6 +111,29 @@ button {
   display: none !important;
 }
 
+.connection-panel {
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.connection-panel p {
+  margin: 6px 0 14px;
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+
+.connection-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.connection-panel:not(.hidden) ~ * {
+  display: none;
+}
+
 .mono {
   font-family: var(--font-mono);
 }

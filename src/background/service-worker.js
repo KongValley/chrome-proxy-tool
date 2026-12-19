@@ -31,13 +31,26 @@ let badgeStatus = null;
 const authAttempts = new Map();
 let writes = Promise.resolve();
 
+async function logStartupFailure(phase, error) {
+  const raw = String(error?.message || error || '未知错误');
+  const reason = /[{}]/.test(raw) ? '异常详情已隐藏' : raw
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[地址已隐藏]')
+    .replace(/\b(?:password|passwd|token|secret|username|user)\s*[:=]\s*\S+/gi, '[凭据已隐藏]')
+    .slice(0, 160);
+  await appendError({
+    error: `后台初始化失败（${phase}）`,
+    details: reason,
+    fatal: true,
+  }).catch(console.error);
+}
+
 function enqueue(operation) {
   const result = writes.then(operation);
   writes = result.catch(() => {});
   return result;
 }
 
-async function getState() {
+async function getState(phase = '') {
   if (cachedState) return cachedState;
   loading ??= loadState().then(async state => {
     try {
@@ -47,6 +60,9 @@ async function getState() {
     }
     cachedState = state;
     return state;
+  }).catch(async error => {
+    if (!phase) await logStartupFailure('普通唤醒', error);
+    throw error;
   }).finally(() => { loading = null; });
   return loading;
 }
@@ -195,7 +211,9 @@ async function commitState(next, { initialize = false, preferencesOnly = false, 
         reason += `，恢复旧配置失败：${rollbackError.message}`;
       }
     }
-    await appendError({ error: '保存或应用代理设置失败', details: reason, fatal: true }).catch(console.error);
+    if (!initialize) {
+      await appendError({ error: '保存或应用代理设置失败', details: reason, fatal: true }).catch(console.error);
+    }
     throw new Error(reason);
   }
   if (!next.enabled && (initialize || enabledChanged)) {
@@ -336,18 +354,32 @@ function syncContextMenus(state) {
   return menuSyncQueue;
 }
 
-async function initializeExtension() {
-  const state = await getState();
-  await syncAlarm(state).catch(console.error);
-  const unknown = state.bypassList.filter(entry => !parseBypass(entry));
-  if (state.enabled && unknown.length) {
-    await appendError({ error: '已保留未识别的旧白名单条目，请核对', details: unknown.join('、') });
+async function initializeExtension(phase) {
+  try {
+    const state = await getState(phase);
+    await syncAlarm(state).catch(error => logStartupFailure('订阅定时器', error));
+    const unknown = state.bypassList.filter(entry => !parseBypass(entry));
+    if (state.enabled && unknown.length) {
+      await appendError({ error: '已保留未识别的旧白名单条目，请核对', details: unknown.join('、') }).catch(console.error);
+    }
+    await commitState(state, { initialize: true });
+  } catch (error) {
+    await logStartupFailure(phase, error);
   }
-  await commitState(state, { initialize: true });
 }
 
-chrome.runtime.onInstalled.addListener(() => enqueue(initializeExtension).catch(console.error));
-chrome.runtime.onStartup.addListener(() => enqueue(initializeExtension).catch(console.error));
+function registerRuntimeListener(event, phase, listener) {
+  try {
+    event.addListener(listener);
+  } catch (error) {
+    void logStartupFailure(phase, error);
+  }
+}
+
+registerRuntimeListener(chrome.runtime.onInstalled, '安装/更新', details =>
+  enqueue(() => initializeExtension(details?.reason === 'install' ? '安装' : '更新')));
+registerRuntimeListener(chrome.runtime.onStartup, '浏览器启动', () =>
+  enqueue(() => initializeExtension('浏览器启动')));
 const { getPageRequests, clearPageRequests } = observePageRequests(getState);
 
 const FEED_ALARM = 'proxypilot:subscriptions';
@@ -696,7 +728,7 @@ if (chrome.webRequest?.onAuthRequired) {
   );
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+registerRuntimeListener(chrome.runtime.onMessage, '注册消息监听器', (message, _sender, sendResponse) => {
   (async () => {
     switch (message?.type) {
       case 'GET_STATUS': {

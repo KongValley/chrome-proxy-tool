@@ -11,6 +11,7 @@ import {
 import { changeConfig, deletionImpact, editChange, equalConfig, parseConfig, parseRuleImport, planImport, validateProxyDependencies } from '../core/config.js';
 import { parseBypass } from '../core/hosts.js';
 import { HISTORY_KEY, STORAGE_KEY } from '../core/storage.js';
+import { createStatusReader, sendBackgroundMessage as sendBg } from '../core/connection.js';
 import { auditRules } from '../core/audit.js';
 import { button, groupOptions, setupManagement } from './management.js';
 import {
@@ -56,7 +57,7 @@ let pageIndex = 0;
 const PAGE_SIZE = 50;
 let activeTab = 'rules';
 let bypassOriginal = null;
-let refreshId = 0;
+const readStatus = createStatusReader('设置页', refreshDiagnostics);
 let pendingChanges = 0;
 let operations = [];
 let audit = new Map();
@@ -95,12 +96,6 @@ function showToast(msg) {
   el.classList.add('show');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.remove('show'), msg.length > 24 ? 6000 : 2200);
-}
-
-async function sendBg(payload) {
-  const res = await chrome.runtime.sendMessage(payload);
-  if (!res?.ok) throw new Error(res?.error || '请求失败');
-  return res;
 }
 
 async function persistChange(change, toastMsg = '') {
@@ -743,7 +738,7 @@ function renderDiagnosticsTab() {
   if (!errorLogs.length) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
-    empty.textContent = '暂无代理错误记录，一切运行正常。';
+    empty.textContent = '暂无错误记录。';
     errContainer.appendChild(empty);
   } else {
     for (const item of errorLogs) {
@@ -791,13 +786,11 @@ function renderAll() {
 }
 
 async function refreshDiagnostics() {
-  const request = ++refreshId;
-  const res = await sendBg({ type: 'GET_STATUS', includeHistory: activeTab === 'history' });
-  if (request !== refreshId) return;
-  if (typeof res.state.enabled !== 'boolean') throw new Error('请在 chrome://extensions/ 重新加载 ProxyPilot');
-  if (!state) $('masterSwitch').disabled = false;
+  const res = await readStatus({ includeHistory: activeTab === 'history' });
+  if (!res) return;
+  const initial = !state;
+  if (initial) $('masterSwitch').disabled = false;
   const next = res.state;
-  if (!next.groups || !next.subscriptions || !next.pausedGroups) throw new Error('请在 chrome://extensions/ 重新加载 ProxyPilot');
   // Audit results and blockers refer to the rule objects from the last refresh.
   if (state && equalConfig(state.pausedGroups, next.pausedGroups) && equalConfig(state.bypassList, next.bypassList) &&
       equalConfig(state.proxies.map(proxy => proxy.id), next.proxies.map(proxy => proxy.id)) && equalConfig(state.rules, next.rules)) {
@@ -810,6 +803,8 @@ async function refreshDiagnostics() {
   proxyControl = res.proxyControl;
   errorLogs = res.errors || [];
   renderAll();
+  if (initial && location.hash) switchTab(location.hash.slice(1));
+  return true;
 }
 
 function previewAudit(items, plan, type) {
@@ -1126,8 +1121,7 @@ $('btnResetBypass').addEventListener('click', async () => {
 
 // Diagnostics
 $('btnRefreshDiagnostics').addEventListener('click', async () => {
-  await refreshDiagnostics();
-  showToast('诊断状态已刷新');
+  if (await refreshDiagnostics()) showToast('诊断状态已刷新');
 });
 
 $('btnCopyPac').addEventListener('click', async () => {
@@ -1140,10 +1134,14 @@ $('btnCopyPac').addEventListener('click', async () => {
 });
 
 $('btnClearErrors').addEventListener('click', async () => {
-  await sendBg({ type: 'CLEAR_ERRORS' });
-  errorLogs = [];
-  renderAll();
-  showToast('已清空错误日志');
+  try {
+    await sendBg({ type: 'CLEAR_ERRORS' });
+    errorLogs = [];
+    renderAll();
+    showToast('已清空错误日志');
+  } catch (error) {
+    showToast(error.message);
+  }
 });
 
 // Settings & backup
@@ -1222,11 +1220,4 @@ chrome.proxy.settings.onChange.addListener(() => {
   if (!pendingChanges) refreshDiagnostics().catch(err => showToast(err.message));
 });
 
-refreshDiagnostics()
-  .then(() => {
-    const initialTab = location.hash.replace(/^#/, '');
-    if (initialTab) switchTab(initialTab);
-  })
-  .catch((err) => {
-    showToast(`加载失败：${err.message}`);
-  });
+refreshDiagnostics().catch(err => showToast(err.message));

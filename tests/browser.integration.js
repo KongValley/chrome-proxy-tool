@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { chromium } from 'playwright-core';
 import { createDefaultState } from '../src/core/defaults.js';
-import { STORAGE_KEY } from '../src/core/storage.js';
+import { ERROR_LOG_KEY, STORAGE_KEY } from '../src/core/storage.js';
 
 async function localEndpoint(t, label, hits) {
   const server = http.createServer((req, res) => {
@@ -119,6 +119,26 @@ async function launch(profile = '', enableBfcache = false, extraArgs = []) {
   const send = message => page.evaluate(msg => chrome.runtime.sendMessage(msg), message);
   const status = () => send({ type: 'GET_STATUS' });
   return { context, page, worker, send, status, errors };
+}
+
+async function openConnectionPopup(t, failures = null) {
+  const { context, worker, errors, page } = await launch();
+  t.after(() => context.close());
+  const popup = await context.newPage();
+  await popup.addInitScript(failures => {
+    const originalSendMessage = chrome.runtime.sendMessage.bind(chrome.runtime);
+    window.statusCalls = [];
+    window.remainingFailures = failures ?? Infinity;
+    chrome.runtime.sendMessage = (message, ...args) => {
+      if (message?.type !== 'GET_STATUS') return originalSendMessage(message, ...args);
+      window.statusCalls.push(performance.now());
+      if (!window.remainingFailures) return originalSendMessage(message, ...args);
+      window.remainingFailures--;
+      return Promise.reject(new Error('Could not establish connection. Receiving end does not exist.'));
+    };
+  }, failures);
+  await popup.goto(new URL('/src/popup/popup.html', worker.url()).href);
+  return { context, popup, page, errors };
 }
 
 test('committed documents survive BFCache and cancelled navigation and isolate iframe resources', async t => {
@@ -410,6 +430,101 @@ test('popup detects HTTP and network failures, filters, adds a selection and und
   await popup.waitForSelector('#siteFailures:has-text("HTTP 404")');
   await assert.rejects(probe.goto(`http://news.test:${port}/offline`));
   await popup.waitForSelector('#siteFailures:has-text("服务器未返回数据")');
+  assert.deepEqual(errors, []);
+});
+
+test('popup recovers from a temporary background status failure with automatic retry', async t => {
+  const { popup, errors } = await openConnectionPopup(t, 1);
+  await popup.locator('#masterSwitch:enabled').waitFor();
+  assert.equal(await popup.evaluate(() => window.statusCalls.length), 2);
+  await popup.locator('#connectionPanel').waitFor({ state: 'hidden' });
+  assert.deepEqual(errors, []);
+});
+
+test('a lost write response refreshes status without replaying the change', async t => {
+  const { popup, errors } = await openConnectionPopup(t, 0);
+  await popup.locator('#masterSwitch:enabled').waitFor();
+  await popup.evaluate(() => {
+    const send = chrome.runtime.sendMessage;
+    window.writes = 0;
+    chrome.runtime.sendMessage = async message => {
+      if (message.type !== 'CHANGE_CONFIG') return send(message);
+      window.writes++;
+      await send(message);
+      throw new Error('The message port closed before a response was received.');
+    };
+  });
+  await popup.locator('.master-switch').click();
+  await popup.locator('#disabledPanel').waitFor();
+  await popup.locator('#toast:has-text("后台服务")').waitFor();
+  assert.equal(await popup.evaluate(() => window.writes), 1);
+  assert.deepEqual(errors, []);
+});
+
+test('settings recover from a timed-out read and open the original diagnostics tab', async t => {
+  const { context, worker, errors } = await launch();
+  t.after(() => context.close());
+  const page = await context.newPage();
+  await page.addInitScript(() => {
+    const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+    chrome.runtime.sendMessage = () => {
+      chrome.runtime.sendMessage = send;
+      return new Promise(() => {});
+    };
+  });
+  await page.goto(new URL('/src/options/options.html#diagnostics', worker.url()).href);
+  await page.locator('#tab-diagnostics.active').waitFor();
+  assert.match(await page.locator('#connectionMessage').textContent(), /正在重试/);
+  assert.equal(await page.locator('#connectionPanel').isVisible(), false);
+  assert.deepEqual(errors, []);
+});
+
+test('popup reports exhausted background retries, logs the failure and reconnects manually', async t => {
+  const { popup, errors } = await openConnectionPopup(t);
+  await popup.locator('#btnReconnect:enabled').waitFor();
+  assert.match(await popup.locator('#connectionPanel').innerText(), /已重试 3 次，仍无法连接后台服务/);
+  assert.equal(await popup.locator('#footerSummary').isVisible(), false);
+  const calls = await popup.evaluate(() => window.statusCalls);
+  assert.equal(calls.length, 4);
+  assert.ok(calls[3] - calls[0] >= 1200);
+  await popup.waitForFunction(async key => {
+    const stored = await chrome.storage.local.get(key);
+    return (stored[key] || []).some(entry => /后台/.test(`${entry.error || ''} ${entry.details || ''}`));
+  }, ERROR_LOG_KEY, { polling: 50 });
+  await popup.evaluate(() => {
+    window.remainingFailures = 0;
+  });
+  await popup.locator('#btnReconnect').click();
+  await popup.locator('#masterSwitch:enabled').waitFor();
+  await popup.locator('#connectionPanel').waitFor({ state: 'hidden' });
+  assert.deepEqual(errors, []);
+});
+
+test('reloading the unpacked extension restarts the worker and preserves settings and diagnostics', async t => {
+  const { context, popup, page, errors } = await openConnectionPopup(t);
+  const readState = page => page.evaluate(async () => (await chrome.runtime.sendMessage({ type: 'GET_STATUS' })).state);
+  const saved = await page.evaluate(() => chrome.runtime.sendMessage({
+    type: 'CHANGE_CONFIG', change: { type: 'SET_MODE', mode: 'system' },
+  }));
+  assert.ok(saved.ok, saved.error);
+  const before = await readState(page);
+  // Chromium requires developer mode to reload an unpacked extension.
+  const manager = await context.newPage();
+  await manager.goto('chrome://extensions/');
+  const toggle = manager.locator('#devMode');
+  if (!await toggle.evaluate(el => el.checked)) await toggle.click();
+  await popup.bringToFront();
+  const [worker] = await Promise.all([
+    context.waitForEvent('serviceworker'),
+    popup.locator('#btnReloadExtension').click({ noWaitAfter: true }).catch(error => {
+      // The extension reload can close this page before Playwright receives the click result.
+      if (!popup.isClosed()) throw error;
+    }),
+  ]);
+  const diagnostics = await context.newPage();
+  await diagnostics.goto(new URL('/src/options/options.html#diagnostics', worker.url()).href);
+  await diagnostics.locator('#errorLogList .error-log-item:has-text("无法连接后台服务")').waitFor();
+  assert.deepEqual(await readState(diagnostics), before);
   assert.deepEqual(errors, []);
 });
 

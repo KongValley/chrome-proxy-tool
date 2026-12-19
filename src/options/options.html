@@ -8,6 +8,14 @@
   <link rel="stylesheet" href="options.css" />
 </head>
 <body>
+  <section id="connectionPanel" class="connection-panel hidden" aria-labelledby="connectionTitle">
+    <strong id="connectionTitle">无法读取代理状态</strong>
+    <p id="connectionMessage" role="status"></p>
+    <div class="connection-actions">
+      <button id="btnReconnect" class="btn btn-primary">重新连接</button>
+      <button id="btnReloadExtension" class="btn">重新加载插件</button>
+    </div>
+  </section>
   <div class="layout">
     <aside class="sidebar">
       <div class="sidebar-brand">
@@ -402,7 +410,7 @@
         <div class="page-header">
           <div>
             <h1>PAC 脚本与诊断</h1>
-            <p class="page-desc">实时查看当前生成的 PAC 分流脚本、Chrome 代理控制权状态以及代理连接错误日志。</p>
+            <p class="page-desc">查看 PAC 分流脚本、Chrome 代理控制权和错误日志。</p>
           </div>
           <button id="btnRefreshDiagnostics" class="btn">
             <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -448,8 +456,8 @@
         <div class="panel-card">
           <div class="strategy-bar" style="margin-bottom: 10px;">
             <div>
-              <div class="card-title">代理错误日志</div>
-              <div class="card-sub">来自 <span class="mono">chrome.proxy.onProxyError</span> 的最近 30 条记录</div>
+              <div class="card-title">错误日志</div>
+              <div class="card-sub">最近 30 条后台启动、通信和代理错误记录</div>
             </div>
             <button id="btnClearErrors" class="btn btn-sm btn-danger">清空日志</button>
           </div>

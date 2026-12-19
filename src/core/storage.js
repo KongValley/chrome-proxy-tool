@@ -69,6 +69,8 @@ export async function loadErrors() {
 let pendingLog = Promise.resolve();
 
 function queueLog(operation) {
+  // An extension page can now log an outage while the worker is starting up.
+  if (globalThis.navigator?.locks) return navigator.locks.request(ERROR_LOG_KEY, operation);
   const result = pendingLog.then(operation);
   pendingLog = result.catch(() => {});
   return result;

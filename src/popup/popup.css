@@ -53,8 +53,13 @@ body {
   border-left: 1px solid var(--border);
 }
 
-body:has(#disabledPanel:not(.hidden)) {
+body:has(#disabledPanel:not(.hidden), #connectionPanel:not(.hidden)) {
   min-height: 0;
+}
+
+.popup-app:has(#connectionPanel:not(.hidden)) :is(.header-actions, .brand-subtitle),
+.popup-app:has(#connectionPanel:not(.hidden)) + .toast {
+  display: none;
 }
 
 #resumeHint {

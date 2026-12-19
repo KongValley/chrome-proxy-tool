@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "ProxyPilot 代理管家",
   "short_name": "ProxyPilot",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAs0uPM3mXdzlmrfrd1HB8CFbSwnuglyuzPUCJZw3fe2dVCdF3D7L5xr+B2OP0fJpYs90brtZVTeC12PnJl9TV52LacCcDop1RJSqjjfSuou1C++xsj9jKx/vyVQziObh05ei4JyC1IjMZHbVDlCz/w/z0Zgc/aQA00qtf0HEum7mejlG3sxuNPZ2jnaOnzhVWKjEozo4bGBcTve6aS0CtZsrBY8UVwgpCCBng4eB1o1bjmhLHeeaj+De22YFJToDQu+DEHYs0vj1BAJGEHaJOEVkY7E7LqWDB793vKxP86AN6f1Sz2zSZmcug6vAbON1wYLcl3iGAW6+Q3T2FGBBtmQIDAQAB",
   "description": "轻松管理 Chrome 网页是否走代理：支持一键切换当前网站代理/直连、智能分流规则、多代理服务器配置与 PAC 脚本。",
   "permissions": [

@@ -2,6 +2,11 @@ body {
   min-height: 100vh;
 }
 
+.connection-panel {
+  max-width: 390px;
+  margin: 20vh auto 0;
+}
+
 .layout {
   display: flex;
   min-height: 100vh;

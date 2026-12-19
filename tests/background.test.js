@@ -3,15 +3,16 @@ import test from 'node:test';
 import { createDefaultState, normalizeState } from '../src/core/defaults.js';
 import { changeConfig } from '../src/core/config.js';
 import { historyEntry } from '../src/core/history.js';
-import { HISTORY_KEY, STORAGE_KEY, appendError, clearErrors, loadErrors } from '../src/core/storage.js';
+import { ERROR_LOG_KEY, HISTORY_KEY, STORAGE_KEY, appendError, clearErrors, loadErrors } from '../src/core/storage.js';
 
-async function setup(t, sessionQuota = 10485760) {
+async function setup(t, sessionQuota = 10485760, startupEvent) {
   const storage = { [STORAGE_KEY]: createDefaultState() };
   const calls = [];
   const status = { levelOfControl: 'controlled_by_this_extension', value: { mode: 'direct' } };
   storage[STORAGE_KEY].mode = 'direct';
   let handleMessage;
   let handleAuth;
+  let installed;
   let startup;
   let clickMenu;
   let onRequest;
@@ -51,7 +52,8 @@ async function setup(t, sessionQuota = 10485760) {
       clear: async name => alarms.delete(name),
     },
     runtime: {
-      onInstalled: unused, onStartup: { addListener(fn) { startup = fn; } },
+      onInstalled: { addListener(fn) { installed = fn; } },
+      onStartup: startupEvent ?? { addListener(fn) { startup = fn; } },
       onMessage: { addListener(fn) { handleMessage = fn; } },
     },
     proxy: { settings, onProxyError: unused },
@@ -97,8 +99,8 @@ async function setup(t, sessionQuota = 10485760) {
     if (!frameId) frames.set(tabId, { documentId, frameId, url });
     onCommitted({ tabId, documentId, url, frameId, parentDocumentId, parentFrameId });
   }
-  return { change, send, auth, status, calls, local, settings, storage, startup, clickMenu, menus,
-    onRequest, onTabRemoved, commit, session, alarms, alarmHandler };
+  return { change, send, auth, status, calls, local, settings, storage, installed, startup, clickMenu,
+    menus, onRequest, onTabRemoved, commit, session, alarms, alarmHandler };
 }
 
 test('resource shortcuts validate the page and all observed ports before updating an exact rule', async t => {
@@ -434,6 +436,81 @@ test('startup preserves legacy entries and unrelated changes do not remove them'
   assert.deepEqual(storage[STORAGE_KEY].bypassList, entries);
   assert.match((await send({ type: 'GET_STATUS' })).errors[0].details, /unknown/);
   assert.equal((await change({ type: 'SET_BYPASS', entries: ['bad/entry'], original: entries })).ok, false);
+});
+
+test('install, update and browser startup failures carry phases, redact data and deduplicate', async t => {
+  const { installed, startup, local, settings, send } = await setup(t);
+  const get = local.get;
+  local.get = async key => {
+    if (key === STORAGE_KEY) {
+      throw new Error('read https://alice:hunter2@proxy.test/state?token=abc123 password=hunter2');
+    }
+    return get(key);
+  };
+  await installed({ reason: 'install' });
+  await installed({ reason: 'install' });
+  let errors = await loadErrors();
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].error, '后台初始化失败（安装）');
+  assert.equal(errors[0].count, 2);
+  assert.equal(errors[0].details, 'read [地址已隐藏] [凭据已隐藏]');
+  assert.doesNotMatch(errors[0].details, /alice|hunter2|proxy\.test|abc123/);
+
+  local.get = get;
+  assert.ok((await send({ type: 'GET_STATUS' })).ok);
+  const settingsGet = settings.get;
+  settings.get = async () => { throw new Error('proxy control denied'); };
+  await installed({ reason: 'update' });
+  await startup();
+  errors = await loadErrors();
+  assert.deepEqual(errors.map(item => item.error), [
+    '后台初始化失败（浏览器启动）',
+    '后台初始化失败（更新）',
+    '后台初始化失败（安装）',
+  ]);
+  assert.equal(errors[0].details, 'proxy control denied');
+  settings.get = settingsGet;
+});
+
+test('ordinary wake records first-load failures and diagnostic write failures stay isolated', async t => {
+  t.mock.method(console, 'error', () => {});
+  const { send, startup, local, storage, menus } = await setup(t);
+  const get = local.get;
+  const failure = new Error('load failed for https://user:secret@example.test/state?token=abc123');
+  local.get = async key => {
+    if (key === STORAGE_KEY) throw failure;
+    return get(key);
+  };
+  assert.equal((await send({ type: 'GET_STATUS' })).error, failure.message);
+  assert.equal((await send({ type: 'GET_STATUS' })).error, failure.message);
+  let errors = await loadErrors();
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].error, '后台初始化失败（普通唤醒）');
+  assert.equal(errors[0].count, 2);
+  assert.doesNotMatch(errors[0].details, /user|secret|example\.test|abc123/);
+
+  const set = local.set;
+  local.set = async data => {
+    if (Object.hasOwn(data, ERROR_LOG_KEY)) throw new Error('diagnostic quota exceeded');
+    return set(data);
+  };
+  local.get = get;
+  storage[STORAGE_KEY].bypassList.push('unknown/entry');
+  await startup();
+  assert.ok(menus.size);
+  assert.ok(storage[STORAGE_KEY].bypassList.includes('unknown/entry'));
+});
+
+test('synchronous startup listener registration failures do not block other listeners', async t => {
+  const { send } = await setup(t, 10485760, {
+    addListener() { throw new Error('startup hook unavailable'); },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const errors = await loadErrors();
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].error, '后台初始化失败（浏览器启动）');
+  assert.equal(errors[0].details, 'startup hook unavailable');
+  assert.equal((await send({ type: 'GET_STATUS' })).ok, true);
 });
 
 test('direct and system shortcuts respect current mode and the context menu warning', async t => {
